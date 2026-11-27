@@ -90,25 +90,35 @@ does not require you to install or use the Codex CLI.
 
 **Current release stage: public alpha.** Installation builds from source and needs
 Apple's Command Line Tools. There is no Apple-notarized, ready-made download yet.
-The desktop connection uses a private protocol, so it supports a specific Mac App
-version rather than every current or future release.
+The desktop connection uses a private protocol. **Overview → Service checks**
+shows whether the installed Codex Mac App answers the bridge. On the Mac tested
+with **26.1120.50957 (build 30866)**, the desktop endpoint refused connections
+after a restart. Bridge **0.4.9** can open saved messages and accept dictation for
+existing local chats. For older chat formats it checks the creator and workspace
+against the active account and reads public messages through the signed Mac App
+utility. Shared local histories have a separate opt-in.
+The Mac's signed queue service accepts the message for the selected chat.
+Codex Mac App opens that chat and processes its queue when the chat is idle.
+To enable dictation on a paired installation, follow the [usage guide](docs/usage.md#dictation-in-an-existing-chat).
 
 ## What you need
 
 | Component | Supported / reviewed combination |
 | --- | --- |
 | Mac | macOS 14 or later; Apple Silicon is the reviewed setup |
-| Codex in the Mac App | **26.915.31945, build 9922**; supported `Codex.app` or `ChatGPT.app` identity |
+| Codex in the Mac App | Recognized `Codex.app` or `ChatGPT.app` identity; app versions are informational, with service checks across updates |
 | Glasses | **Even G2**, with the Even Realities phone app and Terminal Mode; vendor setup includes the R1 ring |
 | G2 firmware / phone app | Exact versions have not been recorded for certification; no universal/minimum firmware claim |
 | Connection | Tailscale for new setup; existing LAN/interface profiles can be preserved |
 | Apple tools | Command Line Tools with Swift 6 or later and Python 3 |
 | Included dependency | Pinned Even Terminal **0.10.4**; Node **26.9.0** |
 
-The definitive release versions are in [compatibility.json](compatibility.json).
-If your Mac App version differs, the installer stops with an explanation. A new
-Mac App build must be reviewed before it is accepted. The bridge does not bypass
-that check or silently start another task engine.
+The central policy in [compatibility.json](compatibility.json) records release
+versions, the reviewed desktop baseline, and protocol method versions.
+A new Mac App build does not disable features or require a bridge release on its
+own. Actual protocol errors appear in service checks. The verified Node runtime,
+package integrity, reply correlation, and protections against duplicate delivery
+remain enforced. The bridge uses the Mac App's existing task engine.
 
 **Does it work without Tailscale?** Even Terminal already supports the same Wi-Fi
 and other network modes. The Codex desktop connection does not inherently require

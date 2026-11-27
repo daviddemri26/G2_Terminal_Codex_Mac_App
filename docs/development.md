@@ -107,5 +107,9 @@ Keep `main` reviewable and use a branch per change. Build and test before instal
 a candidate; record local-service and physical-device results separately. Keep
 secrets and generated artifacts out of commits. Version the bridge and control
 app independently in `compatibility.json`; record changes in `CHANGELOG.md`.
-For a dependency or desktop upgrade, review the actual protocol/patch changes and
-validation before updating compatibility declarations.
+For a dependency upgrade, review actual patch changes before updating the pinned
+runtime. Desktop builds are informational: a new version alone does not require
+a release. Keep protocol method versions, release lists, and runtime policy in
+`compatibility.json`; builders package this same policy for JavaScript, Python,
+and the native UI. Test new-version acceptance, observed failures/recovery, and
+unchanged delivery/correlation guards before installing protocol adaptations.

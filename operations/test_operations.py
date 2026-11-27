@@ -1,5 +1,7 @@
 """Offline lifecycle tests: no launchd calls, real processes, tokens, or live API use."""
 import json
+from contextlib import redirect_stdout
+import io
 import os
 from pathlib import Path
 import plistlib
@@ -98,17 +100,15 @@ class OperationsTests(unittest.TestCase):
         node.assert_not_called()
         self.assertFalse((self.support / 'releases').exists())
 
-    def test_generated_metadata_must_contain_the_reviewed_node_and_desktop(self):
+    def test_generated_metadata_requires_reviewed_node_but_desktop_is_only_a_baseline(self):
         metadata = {'nodeVersion': common.EXPECTED_NODE_VERSION,
             'compatibility': {'nodeVersion': common.EXPECTED_NODE_VERSION,
                 'desktop': {'version': 'UNREVIEWED', 'build': 'UNREVIEWED'}}}
         common.atomic_json(self.source / 'bridge-build.json', metadata)
-        with self.assertRaisesRegex(common.BridgeError, 'compatibility'):
-            self.release()
+        self.release()
         common.atomic_json(self.source / 'bridge-build.json', {'nodeVersion': common.EXPECTED_NODE_VERSION})
         with self.assertRaisesRegex(common.BridgeError, 'metadata'):
             self.release()
-        self.assertFalse((self.support / 'releases').exists())
 
     def test_frozen_manifest_cannot_bless_a_different_node_version(self):
         reference = self.release()
@@ -174,11 +174,11 @@ class OperationsTests(unittest.TestCase):
 
     def test_source_version_requires_the_exact_reviewed_patch_version(self):
         provider = self.source / 'dist/desktop-bridge/provider.mjs'
-        for version in manage.VERSIONS:
+        for version in ('G2 Desktop Bridge ' + value for value in manage.POLICY['desktopVersionLockedBridgeVersions']):
             provider.write_text("version: '" + version + "'")
             self.assertEqual(manage.source_version(self.source), version)
-        self.assertEqual(manage.INSTALL_VERSION, 'G2 Desktop Bridge 0.3.2')
-        for version in ('0.3.3', '0.3.02', '0.3.2-beta', '0.3.01', '0.3.1-beta', '0.3.00', '0.3.0-beta', '0.2.10', '0.2.20', '0.2.30', '0.2.40', '0.2.50', '0.2.60', '0.2.70', '0.2.3-beta', '0.2.4-beta', '0.2.5-beta', '0.2.6-beta', '0.2.7-beta'):
+        self.assertEqual(manage.INSTALL_VERSION, 'G2 Desktop Bridge ' + manage.POLICY['bridgeVersion'])
+        for version in (manage.POLICY['bridgeVersion'], '0.3.3', '0.3.02', '0.3.2-beta', '0.3.01', '0.3.1-beta', '0.3.00', '0.3.0-beta', '0.2.10', '0.2.20', '0.2.30', '0.2.40', '0.2.50', '0.2.60', '0.2.70', '0.2.3-beta', '0.2.4-beta', '0.2.5-beta', '0.2.6-beta', '0.2.7-beta'):
             provider.write_text("version: 'G2 Desktop Bridge " + version + "'")
             with self.assertRaises(common.BridgeError):
                 manage.source_version(self.source)
@@ -201,9 +201,67 @@ class OperationsTests(unittest.TestCase):
             'G2 Desktop Bridge 0.2.5',
             'G2 Desktop Bridge 0.2.6',
             'G2 Desktop Bridge 0.2.7', 'G2 Desktop Bridge 0.2.8', 'G2 Desktop Bridge 0.2.9',
-            'G2 Desktop Bridge 0.3.0', 'G2 Desktop Bridge 0.3.1', 'G2 Desktop Bridge 0.3.2',
+            'G2 Desktop Bridge 0.3.0', 'G2 Desktop Bridge 0.3.1', 'G2 Desktop Bridge 0.3.2', 'G2 Desktop Bridge 0.4.0', 'G2 Desktop Bridge 0.4.1', 'G2 Desktop Bridge 0.4.2', 'G2 Desktop Bridge 0.4.3',
+            'G2 Desktop Bridge 0.4.4', 'G2 Desktop Bridge 0.4.5', 'G2 Desktop Bridge 0.4.6', 'G2 Desktop Bridge 0.4.7', 'G2 Desktop Bridge 0.4.8', 'G2 Desktop Bridge 0.4.9',
         })
         self.assertIn(manage.INSTALL_VERSION, manage.VERSIONS)
+
+    def test_imported_source_version_requires_matching_central_policy_and_provider(self):
+        provider = self.source / 'dist/desktop-bridge/provider.mjs'
+        provider.write_text("import { BRIDGE_VERSION } from './compatibility.mjs';\nversion: BRIDGE_VERSION")
+        policy_path = self.source / 'dist/desktop-bridge/compatibility.json'
+        common.atomic_json(policy_path, manage.POLICY)
+        common.atomic_json(self.source / 'bridge-build.json', {'compatibility': manage.POLICY,
+                           'nodeVersion': common.EXPECTED_NODE_VERSION})
+        self.assertEqual(manage.source_version(self.source), manage.INSTALL_VERSION)
+        provider.write_text("import { BRIDGE_VERSION } from './compatibility.mjs';\nversion: BRIDGE_VERSION; version: 'G2 Desktop Bridge 0.3.2'")
+        with self.assertRaises(common.BridgeError):
+            manage.source_version(self.source)
+        provider.write_text("import { BRIDGE_VERSION } from './compatibility.mjs';\nversion: BRIDGE_VERSION")
+        bad_policy = dict(manage.POLICY, bridgeVersion='99.0.0')
+        common.atomic_json(policy_path, bad_policy)
+        common.atomic_json(self.source / 'bridge-build.json', {'compatibility': bad_policy,
+                           'nodeVersion': common.EXPECTED_NODE_VERSION})
+        with self.assertRaises(common.BridgeError):
+            manage.source_version(self.source)
+        common.atomic_json(policy_path, manage.POLICY)
+        common.atomic_json(self.source / 'bridge-build.json', {'compatibility': manage.POLICY})
+        provider.write_text('version: BRIDGE_VERSION')
+        with self.assertRaises(common.BridgeError):
+            manage.source_version(self.source)
+
+    def test_operations_installs_the_same_central_policy_next_to_loader(self):
+        manage.install_operations(self.support)
+        self.assertEqual(common.read_json(self.support / 'operations/compatibility.json'), manage.POLICY)
+        self.assertTrue((self.support / 'operations/compatibility.py').is_file())
+        self.assertEqual((self.support / 'operations/compatibility.json').stat().st_mode & 0o777, 0o600)
+
+    def test_install_accepts_future_desktop_build_and_keeps_managed_switch(self):
+        arguments = ['manage.py', 'install', '--apply', '--support', str(self.support),
+                     '--source', str(self.source), '--config', str(self.config_path)]
+        future = {'CFBundleShortVersionString': '99.123.456', 'CFBundleVersion': '999999'}
+        with patch('sys.argv', arguments), patch.object(manage, 'desktop_build', return_value=future), \
+             patch.object(manage, 'source_version', return_value=manage.INSTALL_VERSION), \
+             patch.object(manage, 'prepare_release', return_value={'name': 'synthetic-current'}), \
+             patch.object(manage, 'loaded', return_value=False), \
+             patch.object(manage, 'switch_release') as switch, patch.object(manage, 'prune_releases'), \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(manage.main(), 0)
+        switch.assert_called_once()
+        self.assertEqual(switch.call_args.args[1]['activeRelease'], {'name': 'synthetic-current'})
+
+    def test_install_accepts_recognized_apps_with_ambiguous_build_metadata(self):
+        arguments = ['manage.py', 'install', '--apply', '--support', str(self.support),
+                     '--source', str(self.source), '--config', str(self.config_path)]
+        with patch('sys.argv', arguments), patch.object(manage, 'desktop_build', return_value=None), \
+             patch.object(manage, 'desktop_present', return_value=True), \
+             patch.object(manage, 'source_version', return_value=manage.INSTALL_VERSION), \
+             patch.object(manage, 'prepare_release', return_value={'name': 'synthetic-current'}), \
+             patch.object(manage, 'loaded', return_value=False), \
+             patch.object(manage, 'switch_release') as switch, patch.object(manage, 'prune_releases'), \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(manage.main(), 0)
+        switch.assert_called_once()
 
     def test_private_atomic_files_and_exclusive_lock(self):
         path = self.support / 'status.json'
@@ -245,6 +303,7 @@ class OperationsTests(unittest.TestCase):
         plist = common.make_plist(self.support, '/test/python')
         self.assertTrue(plist['RunAtLoad'])
         self.assertTrue(plist['KeepAlive'])
+        self.assertEqual(plist['ProcessType'], 'Interactive')
         self.assertEqual(plist['LimitLoadToSessionType'], 'Aqua')
         self.assertEqual(plist['Umask'], 0o077)
         self.assertNotIn('UserName', plist)

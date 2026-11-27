@@ -73,7 +73,7 @@ struct BridgeWindow: View {
                     if let action = model.busyAction {
                         HStack(spacing: 10) {
                             ProgressView().controlSize(.small)
-                            Text(action == "diagnose" ? "Checking installation…" : "Applying your request…").font(.system(size: 12))
+                            Text(action == "diagnose" ? "Checking services…" : "Applying your request…").font(.system(size: 12))
                         }.foregroundStyle(Palette.secondary)
                     }
                     if let text = model.notice {
@@ -200,8 +200,10 @@ struct BridgeWindow: View {
                 }
             }.padding(21).frame(maxWidth: .infinity, alignment: .leading).panel()
 
-            HStack(spacing: 13) {
-                connectionCard(title: "Mac App connection", icon: "desktopcomputer", value: snapshot.desktopCompatible ? (snapshot.desktopAvailable ? "Available" : "App is closed") : "Check compatibility", available: snapshot.desktopCompatible && snapshot.desktopAvailable)
+            HStack(alignment: .top, spacing: 13) {
+                connectionCard(title: "Mac App connection", icon: "desktopcomputer", value: snapshot.desktopAvailable ? "Available" : "Not available", available: snapshot.desktopAvailable,
+                    detail: snapshot.desktopVersionLabel,
+                    information: snapshot.desktopBuildNote)
                 connectionCard(title: networkTitle(snapshot), icon: "network", value: snapshot.networkVerified == false ? "Configured · not checked" : snapshot.networkAvailable ? "Available" : "Not available", available: snapshot.networkAvailable)
             }
 
@@ -220,6 +222,8 @@ struct BridgeWindow: View {
                     .buttonStyle(BridgeButtonStyle()).accessibilityIdentifier("open-mac-app")
             }.padding(.top, 5)
 
+            serviceChecks
+
             if !snapshot.installed {
                 Button { model.openGuide() } label: { Label("Start with the installation guide", systemImage: "book") }
                     .buttonStyle(BridgeButtonStyle(primary: true))
@@ -236,6 +240,63 @@ struct BridgeWindow: View {
                 if let date = model.lastRefresh { Text("Updated \(date.formatted(date: .omitted, time: .shortened)) · refreshes automatically") }
                 else { Text("Waiting for status") }
             }.font(.system(size: 10)).foregroundStyle(Palette.secondary.opacity(0.75)).padding(.top, 2)
+        }
+    }
+
+    private var serviceChecks: some View {
+        VStack(alignment: .leading, spacing: 17) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Service checks").font(.system(size: 14, weight: .semibold))
+                    Text("Availability and the last check for each function.")
+                        .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                }
+                Spacer(minLength: 0)
+                Button { model.perform("diagnose") } label: { Label("Check services", systemImage: "checkmark.shield") }
+                    .buttonStyle(BridgeButtonStyle()).disabled(model.busyAction != nil || model.isRefreshing || model.preview)
+                    .accessibilityIdentifier("check-services")
+            }
+            if let services = model.serviceChecks, !services.isEmpty {
+                ForEach(Array(services.enumerated()), id: \.element.id) { index, service in
+                    if index > 0 { Divider().overlay(Palette.border) }
+                    serviceCheckRow(service)
+                }
+            } else {
+                notice("Individual service results are not available from this controller yet. Run Check services to request the latest details.", icon: "questionmark.circle", color: Palette.secondary)
+            }
+            Text("This read-only check sends no prompt. Phone and glasses delivery needs a separate check on your devices.")
+                .font(.system(size: 10)).foregroundStyle(Palette.secondary).lineSpacing(3)
+        }.padding(21).frame(maxWidth: .infinity, alignment: .leading).panel()
+            .accessibilityIdentifier("service-checks")
+    }
+
+    private func serviceCheckRow(_ service: ServiceCheck) -> some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: service.state.icon).font(.system(size: 13))
+                .foregroundStyle(serviceCheckColor(service.state)).frame(width: 16).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(service.label).font(.system(size: 12, weight: .medium))
+                    Spacer(minLength: 0)
+                    Text(service.state.label).font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(serviceCheckColor(service.state))
+                }
+                Text(service.detail).font(.system(size: 11)).foregroundStyle(Palette.secondary).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let date = service.checkedDate {
+                    Text("Checked \(date.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.system(size: 9)).foregroundStyle(Palette.secondary.opacity(0.8))
+                }
+            }
+        }.accessibilityElement(children: .combine).accessibilityIdentifier("service-" + service.id)
+    }
+
+    private func serviceCheckColor(_ state: ServiceCheckState) -> Color {
+        switch state {
+        case .healthy: Palette.accent
+        case .error: .orange
+        case .unknown: Palette.secondary
+        case .info: .cyan
         }
     }
 
@@ -354,8 +415,8 @@ struct BridgeWindow: View {
             Text("Already paired? Keep using your saved host. Moving this app or changing text settings does not require pairing again.")
                 .font(.system(size: 11)).foregroundStyle(Palette.secondary).lineSpacing(4)
             VStack(alignment: .leading, spacing: 8) {
-                Text("Reviewed compatibility").font(.system(size: 13, weight: .semibold))
-                Text("Codex Mac App 26.915.31945 · build 9922\nEven Terminal 0.10.4 · Even G2\nExact phone app and glasses firmware versions have not been recorded.")
+                Text("Compatibility by function").font(.system(size: 13, weight: .semibold))
+                Text("Codex Mac App \(snapshot.desktopVersionLabel)\nService checks show the availability of each function after an update.\nConfirm delivery on your phone and Even G2 glasses separately.")
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary).lineSpacing(5)
             }.padding(20).frame(maxWidth: .infinity, alignment: .leading).panel()
         }
@@ -398,7 +459,7 @@ struct BridgeWindow: View {
             }.padding(23).panel()
             VStack(alignment: .leading, spacing: 16) {
                 Text("Installation check").font(.system(size: 14, weight: .semibold))
-                Text("Verify the installed files, Mac App compatibility, and service health. This check does not change your installation.")
+                Text("Verify the installed files, Mac App connection, and service health. This check does not change your installation.")
                     .font(.system(size: 12)).foregroundStyle(Palette.secondary).lineSpacing(4)
                 HStack(spacing: 10) {
                     Button { model.perform("diagnose") } label: { Label("Check Installation", systemImage: "checkmark.shield") }
@@ -431,10 +492,15 @@ struct BridgeWindow: View {
         }
     }
 
-    private func connectionCard(title: String, icon: String, value: String, available: Bool) -> some View {
+    private func connectionCard(title: String, icon: String, value: String, available: Bool, detail: String? = nil, information: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) { Image(systemName: icon).font(.system(size: 12)); Text(title).font(.system(size: 11, weight: .medium)) }.foregroundStyle(Palette.secondary)
             HStack(spacing: 7) { Circle().fill(available ? Palette.accent : Color.orange).frame(width: 5, height: 5); Text(value).font(.system(size: 13, weight: .medium)) }
+            if let detail { Text(detail).font(.system(size: 10)).foregroundStyle(Palette.secondary) }
+            if let information {
+                Text(information).font(.system(size: 10)).foregroundStyle(Palette.secondary).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(19).panel()
     }
 

@@ -5,12 +5,12 @@ or selects arbitrary executables. Read-only polling does not hash runtime files.
 """
 import argparse
 from contextlib import suppress
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
-import socket
 import stat
 import subprocess
 import sys
@@ -18,14 +18,15 @@ import time
 
 import common
 import manage
-from supervisor import network_address
+from compatibility import FORMATTING_VERSIONS, POLICY
+from desktop_location import DESKTOP_CONNECTION_ACTION, desktop_available
+from supervisor import native_queue_mode, network_address
 
 
 MAX_INPUT_BYTES = 4096
 MAX_JSON_BYTES = 4 * 1024 * 1024
 DEFAULT_TEXT_FORMATTING = {'showTimestamps': True, 'showProgressUpdates': True,
                            'paragraphSpacing': 'original'}
-FORMATTING_VERSIONS = ('G2 Desktop Bridge 0.2.8', 'G2 Desktop Bridge 0.2.9', 'G2 Desktop Bridge 0.3.0', 'G2 Desktop Bridge 0.3.1', 'G2 Desktop Bridge 0.3.2')
 STATES = {
     'not_installed': ('The managed bridge is not installed.', 'Install a reviewed release from the project.'),
     'stopped': ('The bridge is stopped.', 'Start the bridge when you are ready.'),
@@ -33,9 +34,11 @@ STATES = {
     'busy': ('A bridge task is active.', 'Wait for it to finish before changing the service.'),
     'delivery_pending': ('A previous delivery still needs confirmation.', 'Check the selected task in the Codex Mac App before changing the service.'),
     'starting': ('The supervised bridge is starting.', 'The service will reconnect automatically.'),
-    'waiting_for_desktop': ('The Codex Mac App is unavailable.', 'Open the Codex Mac App; the bridge will reconnect automatically.'),
+    'native_queue_mode': ('Saved history and queued dictation are enabled.',
+                          'Open the selected chat on the glasses. Live actions need the desktop connection.'),
+    'waiting_for_desktop': ('The local connection to the Codex Mac App is unavailable.', DESKTOP_CONNECTION_ACTION),
     'waiting_for_tailscale': ('Waiting for the configured network.', 'Open Tailscale on this Mac and connect it.'),
-    'desktop_update_required': ('The Codex Mac App version needs compatibility verification.', 'Review a compatible bridge release before using this version.'),
+    'desktop_update_required': ('The installed legacy bridge still checks the exact Codex Mac App version.', 'Install the adaptive bridge release to remove that legacy version lock.'),
     'unreachable': ('The supervised bridge is not responding.', 'Run diagnostics. Unconfirmed messages are never resent automatically.'),
     'unmanaged_service': ('Another service owns the bridge port.', 'Inspect the existing service before starting this bridge.'),
     'invalid_installation': ('The managed installation needs attention.', 'Run diagnostics or reinstall a reviewed release.'),
@@ -50,6 +53,119 @@ STATES = {
 
 def checked_at():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+BRIDGE_SERVICES = {
+    'catalog': ('Task catalog', 'The most recent task catalog read succeeded.',
+                'The task catalog could not be read.', 'The task catalog has not been checked.'),
+    'ipc': ('Desktop protocol', 'The most recent desktop protocol exchange succeeded.',
+            'The desktop protocol exchange failed.', 'The protocol has not been checked; socket reachability alone is insufficient.'),
+    'history': ('Task history', 'The most recent task history read succeeded.',
+                'The most recent task history read failed.', 'No task history has been read in this bridge session.'),
+    'messages': ('Messages', 'The most recent message operation succeeded.',
+                 'The most recent message operation failed. Check the task before retrying.',
+                 'Not tested. Sending a real message is required to observe this function.'),
+    'steering': ('Steer', 'The most recent steering operation succeeded.',
+                 'The most recent steering operation failed. Check the task before retrying.',
+                 'Not tested. A real steering request is required to observe this function.'),
+    'questions': ('Questions', 'The most recent question interaction succeeded.',
+                  'The most recent question interaction failed. Check the task before retrying.',
+                  'Not tested. A real question interaction is required to observe this function.'),
+    'approvals': ('Approvals', 'The most recent approval interaction succeeded.',
+                  'The most recent approval interaction failed. Check the task before retrying.',
+                  'Not tested. A real approval interaction is required to observe this function.'),
+    'interruption': ('Stop response', 'The most recent interruption request succeeded.',
+                     'The most recent interruption request failed. Check the task before retrying.',
+                     'Not tested. A real interruption request is required to observe this function.'),
+    'queue': ('Prompt queue', 'The most recent queue check or operation succeeded.',
+              'The most recent queue check or operation failed.', 'The queue has not been checked in this bridge session.'),
+}
+
+
+def bridge_observations(info):
+    """Ignore all server-authored strings and accept only bounded telemetry enums.
+
+    Older runtimes have no health payload. Unknown means not observed; it is
+    never converted to a failure or used to disable an operation.
+    """
+    health = info.get('bridgeHealth') if isinstance(info, dict) else None
+    if (not isinstance(health, dict) or type(health.get('schema')) is not int or health['schema'] != 1
+            or not isinstance(health.get('services'), list) or len(health['services']) > len(BRIDGE_SERVICES)):
+        return {}
+    observed = {}
+    for row in health['services']:
+        if not isinstance(row, dict):
+            return {}
+        identifier, state, timestamp = row.get('id'), row.get('state'), row.get('checkedAt')
+        if (not isinstance(identifier, str) or identifier not in BRIDGE_SERVICES or identifier in observed
+                or not isinstance(state, str) or state not in ('healthy', 'error', 'unknown')):
+            return {}
+        if timestamp is not None:
+            if not isinstance(timestamp, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z', timestamp):
+                return {}
+            try:
+                recorded = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+                if recorded.timestamp() > time.time() + 60:
+                    return {}
+            except (ValueError, OverflowError):
+                return {}
+        if state != 'unknown' and timestamp is None:
+            return {}
+        observed[identifier] = {'state': state, 'checkedAt': timestamp}
+    return observed
+
+
+def service_rows(result, info=None, runtime_manifest=False, http_available=False):
+    rows = []
+    def add(identifier, label, state, detail, timestamp=None):
+        rows.append({'id': identifier, 'label': label, 'state': state, 'detail': detail,
+                     'checkedAt': timestamp})
+    now = result['checkedAt']
+    add('supervisor', 'Background service', 'healthy' if result['running'] else 'info',
+        'The owned background service is registered.' if result['running'] else 'The background service is stopped or not installed.', now)
+    add('http', 'Local HTTP bridge', 'healthy' if http_available else ('error' if result['running'] else 'unknown'),
+        'The authenticated local service matches the installed bridge.' if http_available else 'The installed bridge has not returned a verified local response.', now)
+    if result['desktopCompatible'] and result['desktopAvailable']:
+        desktop_state = 'healthy' if result['reviewedDesktop'] else 'info'
+        desktop_detail = ('The recognized Codex Mac App socket is reachable.' if result['reviewedDesktop'] else
+                          'The Codex Mac App build differs from the reviewed baseline. Its socket is reachable; version changes do not block features.')
+        if result['desktopVersion'] is None:
+            desktop_state = 'healthy'
+            desktop_detail = 'The recognized Codex Mac App socket is reachable. Build metadata is unavailable or ambiguous across installed copies.'
+        if result['state'] == 'desktop_update_required':
+            desktop_state = 'info'
+            desktop_detail = 'The Codex Mac App socket is reachable. This installed legacy bridge still uses an exact app version check.'
+    elif result['desktopCompatible']:
+        desktop_state, desktop_detail = 'error', 'The Codex Mac App is installed. Its local socket is unreachable.'
+    else:
+        desktop_state, desktop_detail = 'error', 'A recognized Codex Mac App installation could not be found.'
+    add('desktop', 'Codex Mac App', desktop_state, desktop_detail, now)
+    add('network', 'Phone network',
+        ('healthy' if result['networkVerified'] else 'info') if result['networkAvailable'] else 'error',
+        ('The local Tailscale connection is available.' if result['networkVerified'] else
+         'The configured network is preserved; phone reachability has not been measured.') if result['networkAvailable'] else
+        'The configured phone network is unavailable.', now)
+    add('runtime', 'Installed runtime', 'unknown',
+        'The release manifest is verified. Run diagnostics for complete runtime and Node verification.' if runtime_manifest else
+        'The installed runtime has not been verified.')
+    observed = bridge_observations(info) if http_available else {}
+    for identifier, (label, healthy, error, unknown) in BRIDGE_SERVICES.items():
+        observation = observed.get(identifier, {'state': 'unknown', 'checkedAt': None})
+        state = observation['state']
+        add(identifier, label, state, {'healthy': healthy, 'error': error, 'unknown': unknown}[state], observation['checkedAt'])
+    health = info.get('bridgeHealth') if http_available and isinstance(info, dict) else None
+    input_check = health.get('dictationInput') if isinstance(health, dict) else None
+    if isinstance(input_check, dict):
+        state, detail, stamp = 'unknown', 'No dictation request observed since the bridge started.', None
+        last_at, has_text = input_check.get('lastAt'), input_check.get('hasText')
+        if (type(last_at) is int and 0 <= last_at <= (time.time() + 60) * 1000 and type(has_text) is bool):
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(last_at / 1000))
+            state = 'healthy' if has_text else 'error'
+            detail = ('The latest prompt request reached the Mac with text.' if has_text else
+                      'The latest prompt request reached the Mac with no text.')
+        add('dictationInput', 'Dictation reaching the Mac', state, detail, stamp)
+    add('glasses', 'Phone and glasses', 'unknown', 'Physical phone and glasses connectivity is not measured by these local checks.')
+    return rows
 
 
 def owned_file(path):
@@ -116,7 +232,11 @@ def assert_owned_plist(support, missing_ok=False):
         raise common.BridgeError('The LaunchAgent record is invalid.')
     actual = plistlib.loads(path.read_bytes())
     expected = common.make_plist(support, '/usr/bin/python3')
-    if actual != expected:
+    # An app-only update must still recognize the prior managed registration.
+    # Accept exactly its old scheduling value; every ownership, executable,
+    # environment, path, and lifecycle field must otherwise match.
+    legacy = dict(expected, ProcessType='Background')
+    if actual != expected and actual != legacy:
         raise common.BridgeError('LaunchAgent ownership changed. No service was modified.')
 
 
@@ -132,17 +252,6 @@ def service_snapshot(support):
         raise common.BridgeError('The loaded LaunchAgent has a different owner. No service was modified.')
     pid_match = re.search(r'(?m)^\s*pid = (\d+)\s*$', result.stdout)
     return {'loaded': True, 'pid': int(pid_match.group(1)) if pid_match else None}
-
-
-def desktop_available():
-    """A socket connection is a reachability probe, never an IPC request."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-        probe.settimeout(.25)
-        try:
-            probe.connect(str(Path.home() / '.codex/ipc/ipc.sock'))
-            return True
-        except OSError:
-            return False
 
 
 def safe_to_change(config, support):
@@ -209,19 +318,26 @@ def status(support):
     result = {'installed': (support / 'control.json').is_file(), 'running': False,
         'launchAtLogin': False, 'bridgeVersion': None, 'previousVersion': None,
         'state': 'not_installed', 'message': '', 'action': '', 'desktopCompatible': False,
-        'desktopAvailable': desktop_available(), 'networkAvailable': False,
+        'desktopAvailable': desktop_available(), 'desktopVersion': None, 'desktopBuild': None,
+        'reviewedDesktop': False, 'networkAvailable': False,
         'networkMode': 'unknown', 'networkVerified': False,
         'safeToChange': False, 'canStart': False, 'canChangePreferences': False, 'canRollback': False,
         'textFormatting': dict(DEFAULT_TEXT_FORMATTING), 'formattingPreferencesValid': True,
         'formattingSupported': False, 'canChangeFormatting': False,
         'pendingUpdate': None,
         'supportPath': str(support), 'checkedAt': checked_at()}
-    result['desktopCompatible'] = common.desktop_build() == common.EXPECTED_BUILD
+    build = common.desktop_build()
+    result['desktopCompatible'] = build is not None or common.desktop_present()
+    result['reviewedDesktop'] = build == common.EXPECTED_BUILD
+    result['desktopVersion'] = build.get('CFBundleShortVersionString') if build else None
+    result['desktopBuild'] = build.get('CFBundleVersion') if build else None
+    runtime_manifest, available, info = False, False, None
     if result['installed']:
         try:
             control = installation(support)
             result['pendingUpdate'] = pending_update(support)
             manifest = release_summary(support, control['activeRelease'])
+            runtime_manifest = True
             result['bridgeVersion'] = manifest['bridgeVersion']
             result['formattingSupported'] = manifest['bridgeVersion'] in FORMATTING_VERSIONS
             result['textFormatting'], result['formattingPreferencesValid'] = saved_formatting(support)
@@ -253,17 +369,20 @@ def status(support):
                 state = 'stopped' if common.port_available(config.get('port', 3456)) else 'unmanaged_service'
                 if state == 'unmanaged_service':
                     result['safeToChange'] = False
-                elif result['desktopCompatible']:
+                else:
                     with suppress(Exception):
                         assert_startable(support, control, config)
                         result['canStart'] = True
             elif available:
-                if not result['desktopCompatible']:
-                    state = 'desktop_update_required'
-                elif not result['desktopAvailable']:
-                    state = 'waiting_for_desktop'
-                elif not result['networkAvailable']:
+                if not result['networkAvailable']:
                     state = 'waiting_for_tailscale'
+                elif not result['desktopCompatible']:
+                    state = 'waiting_for_desktop'
+                elif not result['desktopAvailable']:
+                    state = 'native_queue_mode' if native_queue_mode(info) else 'waiting_for_desktop'
+                elif (not result['reviewedDesktop'] and manifest['bridgeVersion'] in
+                      tuple('G2 Desktop Bridge ' + version for version in POLICY.get('desktopVersionLockedBridgeVersions', []))):
+                    state = 'desktop_update_required'
                 else:
                     state = 'ready' if result['safeToChange'] else 'busy'
             elif responded:
@@ -276,9 +395,9 @@ def status(support):
                     if (service['pid'] and operational.get('supervisorPid') == service['pid'] and
                             time.time() - (support / 'status.json').stat().st_mtime < 60):
                         candidate = operational.get('status')
-                        if candidate in STATES and candidate not in ('ready', 'stopped'):
+                        if candidate in STATES and candidate not in ('ready', 'native_queue_mode', 'stopped'):
                             state = candidate
-                        elif candidate == 'ready':
+                        elif candidate in ('ready', 'native_queue_mode'):
                             state = 'unreachable'
                 if state == 'starting' and not result['networkAvailable']:
                     state = 'waiting_for_tailscale'
@@ -290,6 +409,14 @@ def status(support):
             result.update(state='invalid_installation', safeToChange=False, canStart=False,
                           canChangePreferences=False, canChangeFormatting=False, canRollback=False)
     result['message'], result['action'] = STATES[result['state']]
+    if result['state'] == 'waiting_for_desktop' and available and isinstance(info.get('bridgeHealth'), dict):
+        if info['bridgeHealth'].get('nativeQueueSupported') is True:
+            result['action'] = ('Open a chat on the glasses. If dictation is enabled for that chat, '
+                                'Codex Mac App can receive a queued message. Live controls require the desktop connection.')
+        elif info['bridgeHealth'].get('savedHistorySupported') is True:
+            result['action'] = ('Open a conversation on the glasses to read available saved messages. '
+                                'Live controls require a connection to the Codex Mac App.')
+    result['services'] = service_rows(result, info, runtime_manifest, available)
     return result
 
 
@@ -323,6 +450,11 @@ def diagnostics(support):
             result['message'], result['action'] = STATES[result['state']]
     detail['checks'].append('Glasses connectivity is not measured; this checks the local service and its dependencies.')
     result['diagnostics'] = detail
+    for service in result['services']:
+        if service['id'] == 'runtime' and result['installed']:
+            service.update(state='healthy' if detail['runtimeVerified'] else 'error', checkedAt=checked_at(),
+                           detail='The complete installed runtime and Node version passed verification.' if detail['runtimeVerified'] else
+                           'The installed runtime or Node version failed verification.')
     return result
 
 
@@ -349,12 +481,18 @@ def read_formatting(stream):
 
 
 def check_start(support, control):
-    common.validate_release(support, control['activeRelease'])
-    build = common.desktop_build()
-    if build is not None and build != common.EXPECTED_BUILD:
-        raise common.BridgeError('The Codex Mac App version needs compatibility verification before starting this bridge.')
+    _, manifest = common.validate_release(support, control['activeRelease'])
+    legacy = manifest['bridgeVersion'] in tuple('G2 Desktop Bridge ' + version for version in POLICY['desktopVersionLockedBridgeVersions'])
     for name in manage.OPERATIONS:
-        owned_file(Path(support) / 'operations' / name)
+        path = Path(support) / 'operations' / name
+        # An older installed supervisor is self-contained and does not import
+        # the new central loader. Updating the UI alone must not break its start.
+        if name == 'native_queue.py' and not path.exists() and not path.is_symlink():
+            # The standalone preference utility is optional when starting a previously installed service.
+            continue
+        if legacy and name in ('compatibility.py', 'compatibility.json') and not path.exists() and not path.is_symlink():
+            continue
+        owned_file(path)
 
 
 def assert_control_idle(support, control, config):

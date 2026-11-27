@@ -1,5 +1,125 @@
 # Change log
 
+## Control app 1.2.9 (build 17) / bridge 0.4.9
+
+- Preserve the dictation dialog when a phone reconnects. Signal submission
+  completion or rejection to the originating open view after a real request.
+- Show when a prompt request last reached the Mac and whether it contained
+  text. Report the queued dictation mode independently of the live desktop socket.
+- Verify the original user chat and its parent for shared forks.
+  [Validation on the Mac and G2 glasses](docs/validation-0.4.9.md)
+
+## Control app 1.2.8 (build 16) / bridge 0.4.8
+
+- Resolve user-created chat revisions and forks, including an attached chat,
+  through the signed service. Before reading or sending, verify the selected
+  chat and its original creator, workspace and recorded parent.
+- Preserve an already confirmed native receipt in the prompt response.
+
+## Control app 1.2.7 (build 15) / bridge 0.4.7
+
+- Recognize compressed conversation histories and use the signed app’s public
+  chat history for compatible older formats.
+- Compare both creator identifiers with the active account where needed.
+  Shared local chats have a separate opt-in.
+
+## Control app 1.2.6 (build 14) / bridge 0.4.6 — 2026-11-26
+
+- Send a dictation to the selected existing local chat through the signed Codex
+  Mac App queue utility when the desktop socket is unavailable.
+- Open the selected chat on the Mac so the app can consume its queue. Track
+  admission and receipt separately, and recover delivery records after restart.
+- Include older eligible chats beyond the former catalog limit of 100.
+
+## Control app 1.2.5 (build 13) / bridge 0.4.5 — 2026-11-26
+
+- Show recent saved messages for eligible local conversations when the desktop
+  socket is missing or refuses connections.
+- Mark saved views as read-only. Keep previously displayed questions and
+  approvals out of replay and preserve the native checks for all live actions.
+  [Validation record](docs/validation-0.4.5.md)
+
+## Control app 1.2.4 (build 12) / bridge 0.4.4 — 2026-11-26
+
+- Wait for a usable Tailscale address before starting the HTTP bridge and
+  offering pairing. A stopped profile can still report its cached IPv4 address.
+- Check local socket reachability in the supervisor and controller. An orphaned
+  socket now reports a desktop connection problem even when the HTTP service
+  and task catalog are available.
+- On the Mac tested with Codex Mac App 26.1120.50957 build 30866, the desktop
+  endpoint refused connections. Live history and controls remain unavailable
+  on this installation. [Validation record](docs/validation-0.4.4.md)
+
+## Control app 1.2.3 (build 11) / bridge 0.4.3 — 2026-09-23
+
+- Read the task catalog directly with the pinned Node runtime's read-only SQLite
+  connection. Task listing no longer launches a Python subprocess that can time
+  out under background scheduling.
+- Use the catalog to admit new subscriptions. Existing task controls, including
+  **Steer**, continue to refresh authoritative native state without depending on
+  another catalog read. Preserve final turn, action, and delivery checks.
+- Run the managed LaunchAgent with the `Interactive` process type for responsive
+  phone/glasses requests. Continue accepting the exact owned legacy `Background`
+  registration for safe managed maintenance.
+- Present catalog failures without raw local paths or subprocess details. Keep
+  all earlier bridge versions available for verified rollback.
+
+The 510 offline tests, guarded installation, and authorized live
+**Add prompt → Steer** test passed, including one accepted native steering
+receipt and the expected final response. See
+[the 0.4.3 record](docs/validation-0.4.3.md) for the separate physical-device scope.
+
+## Control app 1.2.2 (build 10) / bridge 0.4.2 — 2026-09-23
+
+- Include top-level local tasks created through Codex Mac App tools in the task
+  catalog. Their `agent_created_thread` source is now recognized alongside `user`
+  while preserving desktop ownership and top-level task checks.
+- Keep the large-snapshot and failed-attempt repairs from 0.4.1. That installed
+  release successfully read all three previously affected tasks; a dedicated
+  authorized test then exposed the catalog omission before a bridge prompt was
+  sent.
+- Preserve bridge 0.4.1 as a supported rollback release and retain existing text
+  preferences, adaptive desktop compatibility, and delivery safeguards.
+
+The 498 offline tests, managed installation, and authorized HTTP/SSE message
+exchange passed; see [the 0.4.2 record](docs/validation-0.4.2.md). Physical
+phone/glasses validation remains separate.
+
+## Control app 1.2.1 (build 9) / bridge 0.4.1 — 2026-09-23
+
+- Decode fragmented desktop snapshots with one frame allocation and direct
+  fragment copies. Large task histories no longer repeatedly copy the entire
+  accumulated frame and stall other tasks sharing the connection.
+- Reuse initial and concurrent snapshot requests. Clear stale task authority
+  after a snapshot timeout so a retry must obtain current desktop state.
+- Finish repeated provider failures with a visible error and idle status; avoid
+  leaving the client falsely busy after a failed attempt.
+- Preserve the adaptive compatibility policy and service checks introduced in
+  0.4.0, along with delivery correlation and protections against duplicate sends.
+
+All **492 offline tests**, Swift checks, the app build, and signature verification
+passed. Managed installation and three installed history reads passed, with
+pairing, preferences, and durable state preserved. A dedicated authorized task
+was created through Codex Mac App; its bridge prompt was not sent because the
+catalog rejected its source. See [the 0.4.1 record](docs/validation-0.4.1.md).
+Physical phone/glasses validation remains pending.
+
+## Control app 1.2.0 (build 8) / bridge 0.4.0 — 2026-09-23
+
+- Continue attempting existing functions across Codex Mac App updates without
+  requiring an exact app version. Centralize release, runtime, and protocol rules
+  in `compatibility.json`, packaged consistently for all components.
+- Show individual service and function checks on Overview. Distinguish observed
+  success, actual errors, and functions not checked since reconnection. Harmless
+  connection/catalogue probes never submit messages or approvals.
+- Accept structurally compatible stream updates across version changes, report
+  malformed state, and reset health observations after disconnect or app updates.
+- Preserve package/Node integrity, the existing Mac task engine, reply correlation,
+  durable delivery, queue ordering, and maintenance guards.
+
+Validation is recorded in [the 0.4.0 record](docs/validation-0.4.0.md). Physical
+phone/glasses checks remain separate from local and offline checks.
+
 ## Control app 1.1.5 (build 7) / bridge 0.3.2 — 2026-09-22
 
 - Refresh the latest Mac state before reconnect replay, message polling, and

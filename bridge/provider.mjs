@@ -1,3 +1,11 @@
+import { BRIDGE_VERSION } from './compatibility.mjs';
+import { classifyCatalogChat, readDesktopCatalog } from './catalog.mjs';
+import { readNativeQueueReceipt, readSavedHistory, verifySavedThreadIdentity, verifySharedThreadIdentity } from './saved-history.mjs';
+import { NativeQueueClient } from './native-queue-client.mjs';
+import { createNativeQueueDelivery } from './native-queue-delivery.mjs';
+import { isNativeQueueConfigured, isNativeQueueEnabled, isSharedNativeQueueEnabled } from './native-queue-opt-in.mjs';
+import { openSelectedDesktopChat } from './open-selected-chat.mjs';
+import { projectOfficialChat } from './official-chat.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -16,7 +24,14 @@ import { DEFAULT_TEXT_FORMATTING, readTextFormatting, validateTextFormatting, fo
 
 const exec = promisify(execFile);
 const catalogScript = join(dirname(fileURLToPath(import.meta.url)), 'catalog.py');
-const expectedBuild = { CFBundleShortVersionString: '26.915.31945', CFBundleVersion: '9922' };
+const savedHistoryDetail = 'Saved history only. Live controls are unavailable.';
+const savedHistoryView = Object.freeze({ savedHistoryOnly: true });
+const nativeQueueDetails = {
+  ready: 'Dictate a message for the Mac. Live controls are unavailable.',
+  queued: 'Queued on the Mac. Waiting for the conversation to receive it.',
+  uncertain: 'Delivery is unconfirmed. Check the conversation on the Mac.',
+  received: 'Message received in the Mac conversation.',
+};
 const terminal = status => ['completed', 'failed', 'interrupted'].includes(status);
 const working = (state, turn) => {
   if (turn?.status !== 'inProgress') return false;
@@ -49,6 +64,12 @@ const TOOL_NAMES = { commandExecution: 'Running a command', fileChange: 'Updatin
 
 export function createDesktopProvider(emit, options = {}) {
   const client = options.client ?? new DesktopIpcClient();
+  function socketUnavailable(error) {
+    if (client.connected !== false || !client.socketPath || error.outcomeUnknown) return false;
+    if (error.syscall === 'connect') return ['ENOENT', 'ECONNREFUSED'].includes(error.code) && error.address === client.socketPath;
+    return error.code === 'ENOENT' && ['lstat', 'stat', 'realpath'].includes(error.syscall)
+      && (error.path === client.socketPath || error.path === dirname(client.socketPath));
+  }
   let store, queue, storageError;
   try {
     const directory = process.env.EVEN_CODEX_BRIDGE_STATE_DIR || join(homedir(), '.even-terminal', 'desktop-bridge-state');
@@ -62,10 +83,111 @@ export function createDesktopProvider(emit, options = {}) {
     try { return validateTextFormatting((options.readTextFormatting ?? readTextFormatting)()); }
     catch { return { ...DEFAULT_TEXT_FORMATTING }; }
   };
-  let catalogCache = [], catalogAt = 0, catalogPromise, checkedBuildAt = 0, checkingBuild, closed = false;
+  let catalogCache = [], catalogAt = 0, catalogPromise, closed = false;
+  let dictationInput = { requests: 0, lastAt: null, hasText: null };
+  const serviceIds = ['catalog', 'ipc', 'history', 'messages', 'steering', 'questions', 'approvals', 'interruption', 'queue'];
+  const health = new Map(serviceIds.map(id => [id, { id, state: 'unknown', checkedAt: null }]));
+  let healthEpoch = 0, catalogEpoch = 0, probeAt = -Infinity, probePromise, desktopEpoch;
+  const recordHealth = (id, state) => {
+    if (!closed && health.has(id)) health.set(id, { id, state, checkedAt: new Date(now()).toISOString() });
+  };
+  const resetHealth = (all = false) => {
+    healthEpoch++; if (all) catalogEpoch++;
+    for (const id of serviceIds.filter(id => all || id !== 'catalog')) health.set(id, { id, state: 'unknown', checkedAt: null });
+    if (storageError) recordHealth('queue', 'error');
+  };
+  const routineRefusal = error => error.statusCode === 409 || [
+    'IPC_STALE_TURN', 'IPC_STALE_ACTION', 'IPC_TASK_BUSY', 'IPC_TASK_IDLE', 'IPC_INVALID_ACTION',
+    'IPC_ACTION_ALREADY_SUBMITTED', 'IPC_QUEUE_STOPPED', 'IPC_UNFOLLOWED',
+  ].includes(error.code);
+  async function observeOperation(id, operation) {
+    const operationEpoch = () => id === 'catalog' ? catalogEpoch : healthEpoch;
+    const epoch = operationEpoch();
+    try {
+      const result = await operation();
+      if (epoch === operationEpoch()) recordHealth(id, 'healthy');
+      return result;
+    } catch (error) {
+      if (epoch === operationEpoch() && !routineRefusal(error)) recordHealth(id, 'error');
+      throw error;
+    }
+  }
+  function probeHealth() {
+    if (closed || probePromise || now() - probeAt < (options.healthProbeIntervalMs ?? 15000)) return;
+    probeAt = now();
+    // Status reads never select a task or exercise a mutation. Version is an
+    // observation epoch only: no release number can deny an operation.
+    probePromise = Promise.resolve().then(async () => {
+      try {
+        const actual = options.desktopVersion ? await options.desktopVersion()
+          : JSON.parse((await exec('python3', [catalogScript, 'version'], { timeout: 3000, maxBuffer: 4096 })).stdout);
+        const next = `${actual.CFBundleShortVersionString ?? ''}:${actual.CFBundleVersion ?? ''}`;
+        if (desktopEpoch !== undefined && desktopEpoch !== next) resetHealth(true);
+        desktopEpoch = next;
+      } catch { /* Bundle metadata is advisory; IPC observations remain usable. */ }
+      if (closed) return;
+      await Promise.allSettled([
+        catalog({ force: true }),
+        ...(typeof client.connect === 'function' && !client.connected ? [observeOperation('ipc', () => client.connect())] : []),
+      ]);
+    }).finally(() => { probePromise = undefined; });
+  }
+  if (storageError) recordHealth('queue', 'error');
   const send = (id, message) => emit(id, {
     ...(['question_answer', 'permission_result'].includes(message.type) ? { bridgeActionReset: true } : {}),
     ...message, sessionId: id, provider: 'codex',
+  });
+  const nativeClient = options.nativeQueueClient ?? new NativeQueueClient();
+  const nativeEnabled = options.isNativeQueueEnabled ?? isNativeQueueEnabled;
+  async function officialIdentity(id) {
+    if (typeof nativeClient.readOfficialChat !== 'function' || !await nativeEnabled(id)) return null;
+    const kind = await (options.classifyCatalogChat ?? classifyCatalogChat)(id);
+    if (kind === 'scoped') return (options.verifySavedThreadIdentity ?? verifySavedThreadIdentity)(id);
+    if (kind === 'shared' && await (options.isSharedNativeQueueEnabled ?? isSharedNativeQueueEnabled)(id)) {
+      return (options.verifySharedThreadIdentity ?? verifySharedThreadIdentity)(id);
+    }
+    return null;
+  }
+  function sameIdentity(a, b) {
+    if (!a || !b || Object.hasOwn(a, 'relation') !== Object.hasOwn(b, 'relation')) return false;
+    if (Object.hasOwn(a, 'relation')) {
+      const left = a.relation, right = b.relation;
+      if (!left || !right || typeof left.forkedFromId !== 'string' || !left.forkedFromId ||
+          !(left.attachedToThreadId === null || (typeof left.attachedToThreadId === 'string' && left.attachedToThreadId)) ||
+          left.forkedFromId !== right.forkedFromId || left.attachedToThreadId !== right.attachedToThreadId) return false;
+    }
+    if (a.shared === true || b.shared === true) return a.shared === true && b.shared === true;
+    return typeof a.creatorUserId === 'string' && a.creatorUserId.length > 0 && a.creatorUserId === b.creatorUserId &&
+      typeof a.creatorAccountId === 'string' && a.creatorAccountId.length > 0 && a.creatorAccountId === b.creatorAccountId &&
+      typeof a.accountScoped === 'boolean' && a.accountScoped === b.accountScoped;
+  }
+  const officialReads = new Map();
+  async function officialView(id, limit, clientId) {
+    const identity = await officialIdentity(id);
+    if (!identity) throw codedError('The selected Mac conversation could not be verified.');
+    // History, sync and the action list can open together on the glasses. Share
+    // only the in-flight retrieval for the very same target and identity.
+    let reading = officialReads.get(id);
+    if (!reading || !sameIdentity(reading.identity, identity)) {
+      reading = { identity, promise: nativeClient.readOfficialChat(id, identity) };
+      officialReads.set(id, reading);
+    }
+    let entries;
+    try { entries = await reading.promise; }
+    finally { if (officialReads.get(id) === reading) officialReads.delete(id); }
+    if (!sameIdentity(identity, await officialIdentity(id))) throw codedError('The selected Mac conversation changed.');
+    return { ...projectOfficialChat(entries, limit, clientId), identity };
+  }
+  const nativeDelivery = createNativeQueueDelivery({ store, now, persist: beginDelivery,
+    enqueue: (...args) => nativeClient.enqueue(...args),
+    readReceipt: async (id, clientId) => {
+      const found = await (options.readNativeQueueReceipt ?? readNativeQueueReceipt)(id, clientId);
+      return found ?? (await officialView(id, 1, clientId)).receipt;
+    },
+    onReceipt: id => {
+      send(id, { type: 'notification', bridgeNativeQueueReceipt: true, message: nativeQueueDetails.received });
+      if (sessions.get(id)?.savedHistoryOnly) send(id, { type: 'status', ...displayStatus(sessions.get(id)) });
+    },
   });
   const safeMessage = error => error.outcomeUnknown
     ? 'Delivery is unconfirmed. Check this task on the Mac or in Remote. Your message will not be sent again automatically.'
@@ -76,10 +198,23 @@ export function createDesktopProvider(emit, options = {}) {
         : error.message ?? String(error);
 
   function displayStatus(local) {
+    if (local?.savedHistoryOnly) {
+      const delivery = nativeDelivery.status(local.id);
+      if (local.nativeQueueAvailable || delivery) return { state: 'idle', ...savedHistoryView,
+        nativeQueueAvailable: local.nativeQueueAvailable === true, nativeQueueDelivery: delivery,
+        detail: nativeQueueDetails[delivery ?? 'ready'] };
+      return { state: 'idle', detail: savedHistoryDetail, ...savedHistoryView };
+    }
     if (local?.syncFailed) return { state: 'idle', detail: 'Unable to sync with the Mac. Reopen this task to retry.' };
     if (local?.interaction) return { state: local.interaction.phase === 'compose' ? 'idle' : 'awaiting',
       detail: local.interaction.phase === 'compose' ? 'Add prompt: tap and hold to dictate. Mac work continues.' : 'Choose a prompt action' };
     return { state: local?.status ?? 'idle', detail: local?.detail ?? 'Ready' };
+  }
+  function savedCapabilities(id) {
+    const local = sessions.get(id);
+    if (!local?.nativeQueueAvailable) return savedHistoryView;
+    const delivery = nativeDelivery.status(id);
+    return { ...savedHistoryView, nativeQueueAvailable: true, ...(delivery && { nativeQueueDelivery: delivery }) };
   }
   function showInteraction(id) {
     const local = sessions.get(id), interaction = local?.interaction;
@@ -177,7 +312,7 @@ export function createDesktopProvider(emit, options = {}) {
       const key = `${first.id}:${latest.turnId}`;
       if (local.queueReadyKey !== key) { local.queueReadyKey = key; local.queueReadyAt = now(); }
       if (now() - local.queueReadyAt < (options.queueQuietMs ?? 1500)) return;
-      await checkBuild(); state = await refresh(id); turns = canonicalTurns(state); latest = turns.at(-1);
+      state = await refresh(id); turns = canonicalTurns(state); latest = turns.at(-1);
       if (closed || storageError || local.interaction || local.disconnected || starting.has(id) || actionSending.has(id) ||
           queueEntries(id)[0]?.id !== first.id || queueEntries(id)[0]?.phase !== 'queued' || store.prompt(id) ||
           `${first.id}:${latest?.turnId}` !== key || conversationStatus(state) !== 'idle' || pendingActions(state).length ||
@@ -193,20 +328,23 @@ export function createDesktopProvider(emit, options = {}) {
       beginDelivery(() => queue.update(first.id, { phase: 'sending', reason: null }));
       sending = first;
       beginDelivery(() => store.beginPrompt(id, first.id));
-      const result = await client.startTurn(id, first.text, first.id, latest.turnId,
-        { queueOnly: true, allowStopped: first.resumed === true, afterTurnId: first.afterTurnId });
+      const result = await observeOperation('messages', () => client.startTurn(id, first.text, first.id, latest.turnId,
+        { queueOnly: true, allowStopped: first.resumed === true, afterTurnId: first.afterTurnId }));
       const accepted = acceptedQueueTurn(client.getState(id), first.id);
       const turnId = accepted?.turnId ?? result?.turn?.id;
       if (typeof turnId !== 'string' || !turnId) throw Object.assign(new Error('The queued prompt was submitted but its delivery needs confirmation.'), { outcomeUnknown: true });
       beginDelivery(() => store.markPrompt(id, { phase: 'acknowledged', turnId }));
       if (queueEntries(id).some(entry => entry.id === first.id)) beginDelivery(() => queue.complete(first.id, turnId));
       const current = client.getState(id); if (current) observe(id, current);
+      recordHealth('queue', 'healthy');
       send(id, { type: 'notification', message: `Queued prompt sent. ${queueEntries(id).length} remaining.` });
     } catch (error) {
+      if (!routineRefusal(error)) recordHealth('queue', 'error');
       if (sending) {
         const accepted = acceptedQueueTurn(client.getState(id), sending.id);
         if (accepted && !storageError) {
           reconcileQueue(id, client.getState(id));
+          recordHealth('queue', 'healthy'); recordHealth('messages', 'healthy');
           send(id, { type: 'notification', message: `Queued prompt sent. ${queueEntries(id).length} remaining.` });
           return; // Exact native identity confirms receipt despite a lost RPC acknowledgement.
         } else if (!storageError) {
@@ -244,8 +382,9 @@ export function createDesktopProvider(emit, options = {}) {
     setStatus(id, 'busy', 'Sending message');
     let acknowledged = false;
     try {
-      const result = steering ? await client.steerTurn(id, text, clientUserMessageId, expectedTurnId)
-        : await client.startTurn(id, text, clientUserMessageId, expectedTurnId);
+      const result = await observeOperation(steering ? 'steering' : 'messages', () => steering
+        ? client.steerTurn(id, text, clientUserMessageId, expectedTurnId)
+        : client.startTurn(id, text, clientUserMessageId, expectedTurnId));
       acknowledged = true;
       store.markPrompt(id, { phase: 'acknowledged', ...(!steering ? { turnId: result?.turn?.id } : {}) });
       const current = client.getState(id); if (current) observe(id, current);
@@ -268,7 +407,7 @@ export function createDesktopProvider(emit, options = {}) {
     interaction.menu = menu; // consume synchronously before any desktop refresh
     interaction.sending = true;
     try {
-      await checkBuild(); const state = await refresh(id);
+      const state = await refresh(id);
       if (local.interaction !== interaction || canonicalTurns(state).at(-1)?.turnId !== interaction.turnId || pendingActions(state).length) {
         throw codedError('This prompt menu expired. Use the current controls; nothing was sent.', 409);
       }
@@ -280,11 +419,12 @@ export function createDesktopProvider(emit, options = {}) {
       }
       if (choiceId === 'stop') {
         pauseQueue(id, 'user');
-        const result = await client.interrupt(id, interaction.turnId);
+        const result = await observeOperation('interruption', () => client.interrupt(id, interaction.turnId));
         resumeDisplay(id); return result;
       }
       if (choiceId === 'queue') {
         beginDelivery(() => queue.enqueue(id, menu.draftText, interaction.turnId));
+        recordHealth('queue', 'healthy');
         const latest = canonicalTurns(state).at(-1);
         if (['failed', 'interrupted'].includes(latest?.status)) pauseQueue(id, latest.status);
         resumeDisplay(id, `Queued. ${queueEntries(id).length} prompt${queueEntries(id).length === 1 ? '' : 's'} waiting.`);
@@ -306,6 +446,7 @@ export function createDesktopProvider(emit, options = {}) {
           if (!selected || !['queued', 'paused'].includes(selected.phase)) throw codedError('This queued prompt is no longer available to remove.', 409);
           beginDelivery(() => queue.remove(selected.id));
         }
+        recordHealth('queue', 'healthy');
         if (choiceId === 'resume') resumeDisplay(id, 'Queue resumed. Prompts will be sent one at a time when the task is ready.');
         else if (queueEntries(id).length) openMenu(id, 'queue-list', state);
         else resumeDisplay(id, 'Queue cleared.');
@@ -501,36 +642,63 @@ export function createDesktopProvider(emit, options = {}) {
     setStatus(id, local.status, local.detail, true);
     local.lastTerminalSyncAt = Date.now();
   }
-  function report(id, error) {
+  function markSyncFailure(id) {
+    const local = sessions.get(id); if (!local) return;
+    // Keep the last actual native activity for lifecycle safety even though
+    // the glasses must leave their failed loading state. A failed read alone
+    // is not evidence that the bridge submitted a message.
+    const state = client.getState(id);
+    if (state) {
+      try { local.lastObservedStatus = conversationStatus(state); } catch { /* retain the previous valid observation */ }
+    }
+    local.syncFailed = true; local.disconnected = true;
+  }
+  function report(id, error, { force = false } = {}) {
     const local = sessions.get(id), message = safeMessage(error);
-    if (!local || message !== local.lastError) send(id, { type: 'error', message });
+    if (local?.savedHistoryOnly && !force && socketUnavailable(error)) return;
+    if (force || !local || message !== local.lastError) send(id, { type: 'error', message });
     if (local) local.lastError = message;
-    const state = client.getState(id), status = state ? conversationStatus(state) : 'idle';
-    setStatus(id, status, error.outcomeUnknown ? 'Delivery unconfirmed' : state ? 'Action needs attention' : 'Reconnecting to Mac');
+    const state = local?.syncFailed || local?.disconnected ? null : client.getState(id);
+    if (!state) {
+      if (local?.syncFailed) {
+        closeInteraction(id, 'The Mac state could not be refreshed. The local draft was not sent.');
+        clearActionControls(id, { force: true });
+      }
+      // Each rejected request must settle the client, including an identical
+      // retry. HTTP failures alone do not reliably clear the glasses spinner.
+      send(id, { type: 'status', state: 'think_end' });
+      send(id, { type: 'status', state: 'text_end' });
+      send(id, clearProgressMessage());
+      if (local) { local.thinking = false; local.finalTextOpen = false; local.progress = ''; }
+      const detail = error.outcomeUnknown ? 'Delivery unconfirmed' : 'Unable to sync with the Mac. Reopen this task to retry.';
+      if (local) setStatus(id, 'idle', detail, true);
+      else send(id, { type: 'status', state: 'idle', detail });
+      return;
+    }
+    setStatus(id, conversationStatus(state), error.outcomeUnknown ? 'Delivery unconfirmed' : 'Action needs attention', force);
     syncTerminalDisplay(id, state, true);
   }
-  function ensureStorage() { if (storageError) throw storageError; }
+
+  function ensureStorage() { if (storageError) { recordHealth('queue', 'error'); throw storageError; } }
   function beginDelivery(callback) {
     try { callback(); }
-    catch (error) { if (error.statusCode !== 409 || error.code === 'QUEUE_STORAGE_ERROR') storageError = error; throw error; }
+    catch (error) { if (error.statusCode !== 409 || error.code === 'QUEUE_STORAGE_ERROR') { storageError = error; recordHealth('queue', 'error'); } throw error; }
   }
-  async function checkBuild() {
-    if (options.skipBuildGuard || Date.now() - checkedBuildAt < 10000) return;
-    checkingBuild ??= exec('python3', [catalogScript, 'version'], { timeout: 5000, maxBuffer: 4096 })
-      .then(({ stdout }) => {
-        const actual = JSON.parse(stdout);
-        if (Object.keys(expectedBuild).some(k => actual[k] !== expectedBuild[k]))
-          throw codedError('The Mac app has been updated. This bridge must be checked for compatibility before sending messages or approvals.');
-        checkedBuildAt = Date.now();
-      }).finally(() => { checkingBuild = undefined; });
-    return checkingBuild;
-  }
-  async function catalog() {
-    if (options.catalog) return options.catalog();
-    if (Date.now() - catalogAt < 10000) return catalogCache;
-    catalogPromise ??= exec('python3', [catalogScript, 'list', process.env.CODEX_HOME || join(homedir(), '.codex')], { timeout: 5000, maxBuffer: 1024 * 1024 })
-      .then(({ stdout }) => { catalogCache = JSON.parse(stdout); catalogAt = Date.now(); return catalogCache; })
-      .finally(() => { catalogPromise = undefined; });
+  async function catalog({ force = false } = {}) {
+    if (!options.catalog && !force && Date.now() - catalogAt < 10000) return catalogCache;
+    catalogPromise ??= observeOperation('catalog', async () => {
+      let rows;
+      try { rows = await (options.catalog ?? readDesktopCatalog)(); }
+      catch {
+        // Raw subprocess/database messages can contain local paths and private
+        // identifiers. The catalogue has no permission to submit a message.
+        throw Object.assign(codedError('The task list is temporarily unavailable. Try reopening the list in a moment.'), { code: 'CATALOG_UNAVAILABLE' });
+      }
+      if (!Array.isArray(rows) || rows.some(row => !row || typeof row.id !== 'string' || typeof row.cwd !== 'string' || !Number.isFinite(row.updated_at))) {
+        throw codedError('The Mac task catalog format could not be read.');
+      }
+      catalogCache = rows; catalogAt = Date.now(); return rows;
+    }).finally(() => { catalogPromise = undefined; });
     return catalogPromise;
   }
 
@@ -620,8 +788,12 @@ export function createDesktopProvider(emit, options = {}) {
   }
 
   function observe(id, state) {
+    try { return observeState(id, state); }
+    catch (error) { recordHealth('history', 'error'); throw error; }
+  }
+  function observeState(id, state) {
     const local = sessions.get(id); if (!local || !state || local.resyncing) return;
-    local.disconnected = false; local.syncFailed = false;
+    local.disconnected = false; local.syncFailed = false; local.savedHistoryOnly = false;
     const turns = canonicalTurns(state), turn = turns.at(-1), actions = pendingActions(state);
     const nextAction = actions[0];
     if (local.action && (local.action.id !== nextAction?.id || local.action.fingerprint !== nextAction?.fingerprint)) {
@@ -630,10 +802,21 @@ export function createDesktopProvider(emit, options = {}) {
         !(!local.ready && terminal(turn?.status)) &&
         !local.shownAnswers.has(JSON.stringify(['question-in-turn', reply.questionItemId, reply.turnId, reply.answer]))) });
     }
-    try { store?.reconcilePrompt(id, turns); store?.reconcileActions(id, actions); reconcileQueue(id, state); }
+    try {
+      const native = nativeDelivery.pending(id);
+      if (native) {
+        for (const turn of turns) {
+          const item = turn.items?.find(item => item.type === 'userMessage' && item.clientId === native.clientUserMessageId);
+          if (item && nativeDelivery.confirm(id, native.clientUserMessageId,
+            { clientUserMessageId: item.clientId, turnId: turn.turnId, itemId: item.id })) break;
+        }
+      } else store?.reconcilePrompt(id, turns);
+      store?.reconcileActions(id, actions); reconcileQueue(id, state);
+    }
     catch (error) { storageError = error; report(id, error); }
     const pending = store?.prompt(id);
     let status = conversationStatus(state);
+    local.lastObservedStatus = status;
     if (pending && pending.phase !== 'unknown' && status === 'idle') status = 'busy';
     if (conversationStatus(state) !== 'idle' || actions.length) local.queueReadyKey = null;
     if (local.interaction) {
@@ -723,10 +906,16 @@ export function createDesktopProvider(emit, options = {}) {
     syncTerminalDisplay(id, state, finishedNow);
   }
 
-  client.on('state', (id, state) => { try { observe(id, state); } catch (error) { report(id, error); } });
+  client.on('connected', () => { resetHealth(); recordHealth('ipc', 'healthy'); });
+  client.on('health', ({ id, state }) => recordHealth(id, state));
+  client.on('state', (id, state) => {
+    try { observe(id, state); recordHealth('history', 'healthy'); }
+    catch (error) { recordHealth('history', 'error'); report(id, error); }
+  });
   client.on('error', error => { for (const id of sessions.keys()) report(id, error); });
   const disconnected = id => {
     const local = sessions.get(id); if (!local) return;
+    if (local.savedHistoryOnly) return;
     // Keep turn/text markers: a fresh snapshot fills only missing text.
     local.presentation = null; local.action = null;
     local.disconnected = true;
@@ -737,17 +926,30 @@ export function createDesktopProvider(emit, options = {}) {
     report(id, Object.assign(new Error('IPC_DISCONNECTED'), { code: 'IPC_DISCONNECTED' }));
     setStatus(id, 'idle', 'Reconnecting to Mac');
   };
-  client.on('disconnected', () => { for (const id of sessions.keys()) disconnected(id); });
+  client.on('disconnected', () => { resetHealth(); recordHealth('ipc', 'error'); for (const id of sessions.keys()) disconnected(id); });
   client.on('threadDisconnected', disconnected);
-  client.on('reconnecting', () => { for (const id of sessions.keys()) setStatus(id, 'idle', 'Reconnecting to Mac'); });
+  client.on('reconnecting', () => {
+    for (const [id, local] of sessions) if (!local.savedHistoryOnly) setStatus(id, 'idle', 'Reconnecting to Mac');
+  });
 
-  async function watch(id, { reshowAction = false, fresh = false } = {}) {
+  async function watch(id, options) {
+    try { return await watchState(id, options); }
+    catch (error) {
+      if (!routineRefusal(error)) markSyncFailure(id);
+      if (!options?.fresh && !options?.preserveSocketError && socketUnavailable(error)) throw codedError('The Codex Mac App connection is unavailable. Live controls are unavailable.');
+      throw error;
+    }
+  }
+  async function watchState(id, { reshowAction = false, fresh = false } = {}) {
     if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) throw codedError('Invalid task identifier.', 400);
-    await checkBuild();
-    if (!(await catalog()).some(t => t.id === id)) throw codedError('Open an existing Codex task in the Mac app, then select it on your glasses.', 404);
     let local = sessions.get(id);
     if (!local) {
-      local = { ready: false, turnKey: null, texts: new Map(), status: 'idle', detail: 'Connecting to Mac', lastAccess: Date.now(), lastSeen: 0,
+      // The catalog admits a new task; it is not a dependency for an existing
+      // native subscription. Listing failures must not retire an active draft
+      // or block its controls. Every mutation still refreshes native state.
+      if (!(await catalog()).some(t => t.id === id)) throw codedError('Open an existing Codex task in the Mac app, then select it on your glasses.', 404);
+      // Another read may have admitted this task while the catalog was loading.
+      local = sessions.get(id) ?? { id, ready: false, turnKey: null, texts: new Map(), status: 'idle', detail: 'Connecting to Mac', lastAccess: Date.now(), lastSeen: 0,
         questionLabels: new Map(), shownAnswers: new Set(), messageHeaders: new Map(),
         formatting: readFormatting(), renderedTexts: new Map() };
       sessions.set(id, local);
@@ -759,13 +961,14 @@ export function createDesktopProvider(emit, options = {}) {
       // Hide those observations until the requested native snapshot arrives.
       local.resyncing = (local.resyncing ?? 0) + 1;
       try {
-        await client.follow(id);
-        const entry = await client.refresh(id);
+        // refresh establishes the subscription itself. Following first would
+        // request a second full snapshot when opening a large task.
+        const entry = await observeOperation('history', () => client.refresh(id));
         state = entry?.state ?? client.getState(id);
       } finally { local.resyncing--; }
       if (reshowAction) clearActionControls(id, { force: true, preservePresentation:
         pendingActions(state).some(action => action.id === local.action?.id && action.fingerprint === local.action?.fingerprint) });
-    } else { await client.follow(id); state = client.getState(id); }
+    } else { await observeOperation('history', () => client.follow(id)); state = client.getState(id); }
     if (state) observe(id, state);
     if (reshowAction) showAction(id, pendingActions(state), true);
     if (reshowAction) syncTerminalDisplay(id, state, true);
@@ -775,23 +978,120 @@ export function createDesktopProvider(emit, options = {}) {
   async function freshWatch(id, reshowAction = false) {
     try { return await watch(id, { fresh: true, reshowAction }); }
     catch (error) {
-      const local = sessions.get(id);
-      if (local) { local.syncFailed = true; local.disconnected = true; }
+      if (!routineRefusal(error)) recordHealth('history', 'error');
+      markSyncFailure(id);
+      const local = sessions.get(id), unavailable = socketUnavailable(error);
+      if (local?.savedHistoryOnly) {
+        if (unavailable) throw error;
+        local.savedHistoryOnly = false;
+      }
       closeInteraction(id, 'The Mac state could not be refreshed. The local draft was not sent.');
       clearActionControls(id, { force: true });
       send(id, { type: 'status', state: 'think_end' });
       send(id, clearProgressMessage());
+      if (unavailable) throw error;
       send(id, { type: 'status', state: 'idle', detail: 'Unable to sync with the Mac. Reopen this task to retry.' });
       send(id, { type: 'notification', message: 'Current task state is unavailable. Old questions were cleared; reconnect to continue.' });
       throw error;
     }
   }
+  async function savedRows(id, limit) {
+    const rows = await (options.readSavedHistory ?? readSavedHistory)(id, limit);
+    if (!Array.isArray(rows)) throw codedError('The selected Mac conversation could not be verified.');
+    if (!rows.length) {
+      const identity = await (options.verifySavedThreadIdentity ?? verifySavedThreadIdentity)(id);
+      if (identity?.accountScoped !== true) throw codedError('The selected Mac conversation could not be verified.');
+    }
+    return rows;
+  }
+  async function readView(id, { reshowAction = false, limit = 1 } = {}) {
+    try { return { state: await freshWatch(id, reshowAction) }; }
+    catch (error) {
+      const local = sessions.get(id);
+      if (!local || !socketUnavailable(error)) throw error;
+      let rows, identity;
+      const savedLimit = Math.max(1, Math.min(10, limit));
+      try {
+        rows = await savedRows(id, savedLimit);
+      } catch {
+        try { ({ rows, identity } = await officialView(id, savedLimit)); }
+        catch {
+          local.savedHistoryOnly = false;
+          throw codedError('Saved history could not be read. Live controls are unavailable.');
+        }
+      }
+      const enabled = await nativeEnabled(id);
+      // A native snapshot may have arrived while the saved transcript was being read.
+      if (client.connected || !local.syncFailed) return { state: await freshWatch(id, reshowAction) };
+      const changed = !local.savedHistoryOnly || local.nativeQueueAvailable !== enabled;
+      local.savedHistoryOnly = true; local.nativeQueueAvailable = enabled;
+      if (changed) send(id, { type: 'status', ...displayStatus(local) });
+      return { rows, identity };
+    }
+  }
+  function requireLiveControls(id) {
+    if (sessions.get(id)?.savedHistoryOnly) {
+      send(id, { type: 'error', message: savedHistoryDetail });
+      send(id, { type: 'status', state: 'idle', detail: savedHistoryDetail });
+      throw codedError(savedHistoryDetail);
+    }
+  }
   async function refresh(id) {
-    const entry = await client.refresh(id), state = entry?.state ?? client.getState(id);
-    if (state) observe(id, state); return state;
+    try {
+      const entry = await observeOperation('history', () => client.refresh(id)), state = entry?.state ?? client.getState(id);
+      if (state) observe(id, state); return state;
+    } catch (error) { if (!routineRefusal(error)) markSyncFailure(id); throw error; }
+  }
+
+  async function queueSavedPrompt(id, text) {
+    const local = sessions.get(id);
+    const checkOutstanding = () => {
+      if (store.prompt(id) || actionSending.has(id) || queuePumping.has(id) || queueEntries(id).length ||
+          local?.interaction || local?.action || local?.lastObservedStatus === 'awaiting' ||
+          pendingActions(client.getState(id)).length || Object.values(store.data.actions).some(action => action.threadId === id)) {
+        throw codedError('A previous message, question or action still needs attention. Check this conversation on the Mac.', 409);
+      }
+    };
+    const guard = () => {
+      ensureStorage();
+      if (closed || client.connected !== false || !local?.syncFailed || !local.savedHistoryOnly ||
+          !local.nativeQueueAvailable) throw codedError('The Mac connection changed. Reopen this conversation before sending.', 409);
+      checkOutstanding();
+    };
+    if (nativeDelivery.pending(id)) await nativeDelivery.reconcile(id);
+    // A failed snapshot can dismiss old controls. Check outstanding controls
+    // before that read as well as directly before the native write.
+    checkOutstanding();
+    // Recheck the account, exact chat and opt-in from disk for every new
+    // request, including a direct phone POST with no preceding history read.
+    const view = await readView(id);
+    if (!view.rows) throw codedError('The Mac connection changed. Reopen this conversation before sending.', 409);
+    guard();
+    nativeDelivery.checkRepeat(id, text);
+    await (options.openSelectedDesktopChat ?? openSelectedDesktopChat)(id);
+    if (!await nativeEnabled(id)) throw codedError('Sending from the glasses is disabled.', 409);
+    const admit = async () => {
+      guard();
+      try {
+        if (view.identity) {
+          if (!sameIdentity(view.identity, await officialIdentity(id))) throw new Error();
+        } else {
+          await savedRows(id, 1);
+        }
+      } catch { throw codedError('The selected Mac conversation could not be verified.'); }
+      if (!await nativeEnabled(id)) throw codedError('Sending from the glasses is disabled.', 409);
+      guard();
+    };
+    const result = await observeOperation('messages', () => nativeDelivery.submit(id, text, guard, admit, view.identity));
+    if (!result.sent) {
+      send(id, { type: 'notification', bridgeNativeQueueReceipt: true, message: 'Queued in Codex Mac App.' });
+      send(id, { type: 'status', ...displayStatus(local) });
+    }
+    return result;
   }
 
   async function respond(id, input) {
+    requireLiveControls(id);
     if (actionSending.has(id) || starting.has(id) || queuePumping.has(id)) throw codedError('A response is already being sent for this task.', 409);
     actionSending.add(id);
     try {
@@ -807,7 +1107,8 @@ export function createDesktopProvider(emit, options = {}) {
       beginDelivery(() => store.beginAction(id, action.id, action.fingerprint)); setStatus(id, 'awaiting', 'Sending your response');
       let acknowledged = false;
       try {
-        const result = await client.respondAction(id, action.id, response);
+        const result = await observeOperation(['question', 'async-question'].includes(action.kind) ? 'questions' : 'approvals',
+          () => client.respondAction(id, action.id, response));
         acknowledged = true;
         store.markAction(id, action.id, action.fingerprint, 'acknowledged');
         local.presentation = null;
@@ -836,12 +1137,21 @@ export function createDesktopProvider(emit, options = {}) {
         } catch (storageFailure) { storageError = storageFailure; }
         throw error;
       }
-    } catch (error) { report(id, error); throw error; }
+    } catch (error) { report(id, error, { force: true }); throw error; }
     finally { actionSending.delete(id); }
   }
 
+  const receiptReads = new Set();
   const interval = setInterval(() => {
     if (closed) return;
+    // A receipt must be recoverable after the bridge restarts, even when the
+    // glasses are disconnected and no subscription has been re-established.
+    for (const id of Object.keys(store?.data.prompts ?? {})) {
+      if (!storageError && nativeDelivery.pending(id) && !receiptReads.has(id)) {
+        receiptReads.add(id);
+        nativeDelivery.reconcile(id).catch(error => report(id, error)).finally(() => receiptReads.delete(id));
+      }
+    }
     for (const [id, local] of sessions) {
       const unresolvedAction = Object.values(store?.data.actions ?? {}).some(a => a.threadId === id);
       if (!local.interaction && !starting.has(id) && !queuePumping.has(id) && !queueEntries(id).length && !store?.prompt(id) && !unresolvedAction && !actionSending.has(id) && Date.now() - local.lastAccess > 180000 && !options.hasClients?.(id)) {
@@ -849,7 +1159,7 @@ export function createDesktopProvider(emit, options = {}) {
       }
       if (refreshing.has(id)) continue;
       refreshing.add(id);
-      checkBuild().then(() => refresh(id)).catch(error => report(id, error)).finally(() => refreshing.delete(id));
+      refresh(id).catch(error => report(id, error)).finally(() => refreshing.delete(id));
     }
   }, options.refreshIntervalMs ?? 20000);
   interval.unref();
@@ -883,15 +1193,26 @@ export function createDesktopProvider(emit, options = {}) {
     isDesktopBridge: true,
     async listSessions(limit = 10, cwd) {
       const rows = await catalog();
-      return rows.filter(t => !cwd || t.cwd === cwd).slice(0, Math.min(Math.max(1, limit), 100)).map(t => ({
+      return rows.filter(t => !cwd || t.cwd === cwd).slice(0, Math.max(1, limit)).map(t => ({
         id: t.id, title: t.title, cwd: t.cwd, timestamp: new Date(t.updated_at * 1000).toISOString(),
-        provider: 'codex', status: displayStatus(sessions.get(t.id)).state, statusKnown: sessions.has(t.id),
+        provider: 'codex', status: displayStatus(sessions.get(t.id)).state,
+        statusKnown: sessions.has(t.id) && !sessions.get(t.id).savedHistoryOnly,
       }));
     },
     async getSessionStatus(id) { return displayStatus(sessions.get(id)).state; },
-    async getInfo() { return { account: {}, model: 'Codex — Mac app', version: 'G2 Desktop Bridge 0.3.2', provider: 'codex' }; },
+    recordDictationRequest(hasText) {
+      if (typeof hasText === 'boolean') dictationInput = { requests: dictationInput.requests + 1, lastAt: now(), hasText };
+    },
+    async getInfo() {
+      probeHealth();
+      return { account: {}, model: 'Codex — Mac app', version: BRIDGE_VERSION, provider: 'codex',
+        bridgeHealth: { schema: 1, savedHistorySupported: true, nativeQueueSupported: true,
+          nativeQueueEnabled: await (options.isNativeQueueConfigured ?? isNativeQueueConfigured)(),
+          dictationInput: { ...dictationInput }, services: [...health.values()].map(service => ({ ...service })) } };
+    },
     async getHistory(id, limit = 10) {
-      const state = await freshWatch(id);
+      const { state, rows } = await readView(id, { limit });
+      if (rows) return rows;
       const turns = canonicalTurns(state);
       const questions = new Set(turns.flatMap(turn => (turn.items ?? []).filter(item => item.questions?.length).map(item => item.id)));
       const byTurn = new Map(turns.map(turn => [turn.turnId, turn]));
@@ -902,16 +1223,34 @@ export function createDesktopProvider(emit, options = {}) {
           : { ...m, text: messageHeader(id, byTurn.get(m.turnId), m.headerItemId ?? m.itemId, m.phase !== 'commentary', false, formatting)
             + formatAssistantText(m.text, formatting) }).slice(-Math.max(1, limit));
     },
-    async sync(id) { return freshWatch(id); },
-    async watch(id) { const state = await freshWatch(id, true); maybeShowQueue(id, true); return state; },
+    async sync(id) {
+      const view = await readView(id);
+      return view.rows ? savedCapabilities(id) : view.state;
+    },
+    async watch(id) {
+      const view = await readView(id, { reshowAction: true });
+      if (view.rows) return savedCapabilities(id);
+      maybeShowQueue(id, true); return view.state;
+    },
     async prompt(id, text) {
       if (!id) throw codedError('New session is not supported by this bridge yet. Create a task in the Mac app or Remote, then select it on your glasses.', 400);
       if (typeof text !== 'string' || !text.trim()) throw codedError('Enter a message first.', 400);
+      if (sessions.get(id)?.savedHistoryOnly && !await nativeEnabled(id)) requireLiveControls(id);
       if (starting.has(id) || actionSending.has(id) || queuePumping.has(id)) throw codedError('An action is already being sent for this task.', 409);
       starting.add(id);
       try {
-        ensureStorage(); await watch(id);
-        const state = await refresh(id), local = sessions.get(id), actions = pendingActions(state);
+        ensureStorage();
+        let state;
+        try {
+          await watch(id, { preserveSocketError: true });
+          state = await refresh(id);
+        } catch (error) {
+          if (!socketUnavailable(error)) throw error;
+          if (!await nativeEnabled(id)) throw codedError('The Codex Mac App connection is unavailable. Live controls are unavailable.');
+          return await queueSavedPrompt(id, text);
+        }
+        nativeDelivery.checkRepeat(id, text);
+        const local = sessions.get(id), actions = pendingActions(state);
         if (actions.length) throw codedError('Please answer the displayed question or approval using its controls. Your message has not been sent as a new task instruction.', 409);
         if (conversationStatus(state) === 'awaiting') throw codedError('This task needs a response in the Mac app or Remote before it can continue.', 409);
         if (local.interaction || (conversationStatus(state) === 'busy' && store.requiresPromptReview(id))) {
@@ -924,15 +1263,16 @@ export function createDesktopProvider(emit, options = {}) {
         // Lock the observed mode so a race cannot turn an idle send into steering.
         return await deliverPrompt(id, text, { expectedTurnId: canonicalTurns(state).at(-1)?.turnId,
           mode: conversationStatus(state) === 'busy' ? 'steer' : 'send' });
-      } catch (error) { report(id, error); throw error; }
+      } catch (error) { report(id, error, { force: true }); throw error; }
       finally { starting.delete(id); }
     },
     async interrupt(id) {
+      requireLiveControls(id);
       const cancellingLocalInput = Boolean(sessions.get(id)?.interaction);
       if (starting.has(id) || actionSending.has(id) || queuePumping.has(id)) throw codedError('An action is already being sent for this task.', 409);
       actionSending.add(id);
       try {
-        await watch(id); await checkBuild(); const state = await refresh(id), local = sessions.get(id);
+        await watch(id); const state = await refresh(id), local = sessions.get(id);
         if (cancellingLocalInput || local.interaction) { resumeDisplay(id, 'Prompt entry cancelled.'); return { ok: true, cancelledLocalInput: true }; }
         if (conversationStatus(state) === 'busy' && !pendingActions(state).length && !store?.prompt(id)) {
           openMenu(id, 'interrupt', state); return { ok: true, menuOpened: true, interrupted: false };
@@ -940,25 +1280,28 @@ export function createDesktopProvider(emit, options = {}) {
         if (store?.prompt(id)) throw codedError('Stop is unconfirmed for the pending message. Check the task on the Mac or in Remote before sending again.', 409);
         if (pendingActions(state).length || conversationStatus(state) === 'awaiting') throw codedError('A question or approval is waiting. Use its current controls, or stop the task on the Mac.', 409);
         return { ok: true, interrupted: false };
-      } catch (error) { report(id, error); throw error; }
+      } catch (error) { report(id, error, { force: true }); throw error; }
       finally { actionSending.delete(id); }
     },
     respondPermission(id, decision, context = {}) { return respond(id, { ...context, decision }); },
     respondQuestion(id, answer, context = {}) { return respond(id, { ...context, answer }); },
     respondAction(id, input) { return respond(id, input); },
     async getActions(id) {
-      await freshWatch(id);
+      if ((await readView(id)).rows) return [];
       maybeShowQueue(id);
       const local = sessions.get(id);
       if (local.interaction?.menu && !local.interaction.menu.consumed) return [{ ...local.interaction.menu.action, local: true, presentation: local.interaction.menu.presentation }];
       return pendingActions(client.getState(id)).map((a, index) => ({ ...a, presentation: index === 0 ? local.presentation : null }));
     },
     getStatus(id) {
-      const local = sessions.get(id); return local ? { ...displayStatus(local), engineState: local.status, localInput: Boolean(local.interaction), queueCount: queueEntries(id).length, queuePaused: queueEntries(id).some(entry => entry.phase !== 'queued'), lastUpdate: local.lastSeen, provider: 'codex' } : null;
+      const local = sessions.get(id);
+      if (local?.savedHistoryOnly) return { ...displayStatus(local), localInput: false, provider: 'codex' };
+      return local ? { ...displayStatus(local), engineState: local.status, localInput: Boolean(local.interaction), queueCount: queueEntries(id).length, queuePaused: queueEntries(id).some(entry => entry.phase !== 'queued'), lastUpdate: local.lastSeen, provider: 'codex' } : null;
     },
     getSubscribedSessions() {
-      return [...sessions].map(([threadId, s]) => ({ threadId, status: s.status, detail: s.detail,
-        submissionPending: Boolean(s.syncFailed) || queueEntries(threadId).length > 0 || queuePumping.has(threadId) || Boolean(s.interaction) || starting.has(threadId) || Boolean(store?.prompt(threadId)) || actionSending.has(threadId) || Object.values(store?.data.actions ?? {}).some(a => a.threadId === threadId),
+      return [...sessions].map(([threadId, s]) => ({ threadId,
+        status: (s.syncFailed || s.disconnected) && ['busy', 'awaiting'].includes(s.lastObservedStatus) ? s.lastObservedStatus : s.status, detail: s.detail,
+        submissionPending: Boolean(s.syncFailed && ['busy', 'awaiting'].includes(s.lastObservedStatus)) || queueEntries(threadId).length > 0 || queuePumping.has(threadId) || Boolean(s.interaction) || starting.has(threadId) || Boolean(store?.prompt(threadId)) || actionSending.has(threadId) || Object.values(store?.data.actions ?? {}).some(a => a.threadId === threadId),
         idleSinceMs: Date.now() - s.lastAccess }));
     },
     async close() { closed = true; clearInterval(interval); clearInterval(queueInterval); clearInterval(statsInterval); clearInterval(commentaryInterval); await client.close(); },

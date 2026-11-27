@@ -151,5 +151,6 @@ npm run test:operations
 The tests use temporary directories and mocks. `control.py --support PATH` and the
 manager's `--support` option support isolated fixtures; they do not make arbitrary
 live mutation safe. Live helpers are kept under `tests/manual/` and excluded from
-the default suite. Never delete durable state or weaken an integrity/version guard
-to make an unsupported installation start.
+the default suite. Never delete durable state or weaken runtime integrity or
+delivery guards to make an installation start. Desktop build versions are
+informational; `compatibility.json` owns the observe policy and shared rules.

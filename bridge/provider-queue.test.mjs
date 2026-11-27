@@ -67,7 +67,8 @@ function setup(options = {}) {
   const queueStore = options.queueStore ?? new PromptQueue();
   const events = [];
   const provider = createDesktopProvider((thread, event) => events.push({ thread, ...event }), {
-    client, store, queueStore, skipBuildGuard: true,
+    client, store, queueStore,
+    desktopVersion: async () => ({ CFBundleVersion: 'synthetic' }),
     catalog: async () => [{ id: THREAD, title: 'Synthetic queue task', cwd: '/synthetic', updated_at: 1 }],
     readTextFormatting: () => ({ ...DEFAULT_TEXT_FORMATTING }),
     refreshIntervalMs: 60000, statsIntervalMs: 60000, commentarySettleMs: 2,
@@ -113,7 +114,10 @@ test('Queue persists the exact draft, restores the current view and never immedi
   const set = setup();
   try {
     const text = '  First café follow-up.\n\nPreserve these spaces.  ';
+    assert.equal((await set.provider.getInfo()).bridgeHealth.services.find(service => service.id === 'queue').state, 'unknown');
     const entry = await enqueue(set, text);
+    assert.equal((await set.provider.getInfo()).bridgeHealth.services.find(service => service.id === 'queue').state, 'healthy');
+    assert.equal((await set.provider.getInfo()).bridgeHealth.services.find(service => service.id === 'messages').state, 'unknown');
     assert.equal(entry.text, text);
     assert.equal(entry.afterTurnId, ORIGINAL_TURN);
     assert.equal(entry.phase, 'queued');
@@ -311,6 +315,7 @@ test('queue storage errors latch sending off even when represented by HTTP 409',
     set.queueStore.save = () => { throw Object.assign(new Error('Synthetic queue storage failure'),
       { code: 'QUEUE_STORAGE_ERROR', statusCode: 409, outcomeUnknown: true }); };
     await assert.rejects(choose(set.provider, 'Queue'), /Synthetic queue storage failure/);
+    assert.equal((await set.provider.getInfo()).bridgeHealth.services.find(service => service.id === 'queue').state, 'error');
     await assert.rejects(set.provider.prompt(THREAD, 'A retry must not silently start'), /Synthetic queue storage failure/);
     noStarts(set);
   } finally { await set.provider.close(); }

@@ -9,7 +9,9 @@
   folders as part of a cleanup or migration.
 - Read `README.md`, `compatibility.json`, and the relevant guide in `docs/` before
   changing runtime behavior or installation. The private desktop protocol is
-  version-sensitive; do not guess compatibility or bypass version/integrity gates.
+  version-sensitive; do not guess compatibility or bypass runtime integrity and
+  delivery guards. Desktop build numbers are informational under the central
+  `compatibility.json` policy; do not reintroduce exact desktop-version locks.
 - Authorized maintenance within the user's requested scope can proceed without
   another confirmation. Respect explicit boundaries such as source-only, no
   restart, no install, or no push. Do not invent additional approval stages.

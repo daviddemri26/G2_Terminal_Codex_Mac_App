@@ -112,15 +112,41 @@ single explicitly requested update, not an online update feed.
 
 ## Recovery after an update
 
-If the Mac App or Node changes, run diagnostics. Review that exact combination and
-rebuild a compatible release before installation. Keep the version/integrity guard;
-the installer checks the reviewed Node version before freezing a candidate, so
-reinstalling cannot silently approve a Node upgrade.
+After a Mac App update, the bridge reconnects and attempts its existing functions.
+A version change alone does not disable observation, messages, Steer, Queue, or
+replies. Open **Overview → Service checks** to see observed health. **Check services**
+also verifies installed files; it never sends a test message or approval. Functions
+not used since reconnection remain **Not checked**. Connection probes do not
+certify message or approval behavior.
+
+Update this bridge when an actual protocol change requires adaptation. Record
+method versions and release rules in the single `compatibility.json` policy.
+The Node runtime remains a pinned dependency: its version and package integrity
+require review, so reinstalling cannot silently approve a Node upgrade.
 An unsupported release must not silently start a second task engine. Restoring a
 previous bridge cannot by itself restore an older Mac App or Node executable.
 
-If Tailscale is unavailable, open it and reconnect. If the Mac App is unavailable,
-open the installed application. If the bridge port belongs to another process,
+If Tailscale reports **Stopped**, reconnect its existing profile. Its CLI can
+still return a cached IP while stopped. Bridge 0.4.4 checks that macOS can bind
+the address before starting the HTTP service or offering it for pairing.
+
+If the service and task catalog respond but **Desktop protocol** fails, open
+Codex Mac App and check again after it finishes starting. A socket file can
+remain on disk after its listener disappears. On the Mac tested on November 26,
+2026, Codex Mac App 26.1120.50957 build 30866 was open and the endpoint still
+refused connections. Bridge 0.4.5 can still show the task list and open saved
+messages for supported conversations. A **Saved history only** notice means
+the client is displaying messages recorded on the Mac. Reopen the conversation
+when the desktop connection returns to regain live controls.
+
+On 0.4.6 the owner can enable dictation through the signed utility bundled in Codex
+Mac App. The setting applies across eligible chats. A paired client shows whether
+dictation is available for the selected chat. A queued or unconfirmed delivery
+protects the installation until the corresponding user message is observed.
+Keep the existing delivery journal when restarting or updating. See the
+[dictation instructions](usage.md#dictation-in-an-existing-chat).
+
+If the bridge port belongs to another process,
 inspect the owner rather than killing unrelated processes.
 
 To remove automatic service registration while retaining configuration, state,

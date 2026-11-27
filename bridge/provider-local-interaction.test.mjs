@@ -58,7 +58,8 @@ function setup(options = {}) {
   const client = new Fake(), events = [];
   const store = options.store ?? new DeliveryStore();
   const provider = createDesktopProvider((thread, message) => events.push({ thread, ...message }), {
-    client, store, skipBuildGuard: true,
+    client, store,
+    desktopVersion: async () => ({ CFBundleVersion: 'synthetic' }),
     catalog: async () => [{ id, title: 'Synthetic task', cwd: '/synthetic', updated_at: 1 }],
     readTextFormatting: () => ({ ...DEFAULT_TEXT_FORMATTING }),
     refreshIntervalMs: 60000, statsIntervalMs: 60000, commentarySettleMs: 2,
@@ -114,10 +115,12 @@ test('only an exact Stop response selection interrupts the observed turn once', 
   const { provider, client } = setup();
   try {
     await provider.interrupt(id);
+    assert.equal((await provider.getInfo()).bridgeHealth.services.find(service => service.id === 'interruption').state, 'unknown');
     const menu = await currentAction(provider), answer = reply(menu, 'Stop response');
     await provider.respondQuestion(id, answer);
     await assert.rejects(provider.respondQuestion(id, answer));
     assert.deepEqual(client.interruptions, [{ thread: id, expectedTurnId: initialTurnId }]);
+    assert.equal((await provider.getInfo()).bridgeHealth.services.find(service => service.id === 'interruption').state, 'healthy');
     assert.equal(client.starts.length + client.steers.length + client.nativeReplies.length, 0);
   } finally { await provider.close(); }
 });
@@ -417,5 +420,33 @@ test('an idle direct send never becomes an unconfirmed steer if the Mac starts w
     };
     await assert.rejects(provider.prompt(id, 'Only send as a follow-up'), /task changed|state changed/i);
     noMutation(client);
+  } finally { await provider.close(); }
+});
+
+test('catalog failure during polling preserves the reviewed draft and exact Steer control', async () => {
+  let catalogUnavailable = false, catalogReads = 0;
+  const { provider, client } = setup({ catalog: async () => {
+    catalogReads++;
+    if (catalogUnavailable) throw new Error('Synthetic catalog unavailable');
+    return [{ id, title: 'Synthetic draft task', cwd: '/synthetic', updated_at: 1 }];
+  } });
+  try {
+    await compose(provider);
+    await provider.prompt(id, 'Keep this exact synthetic draft');
+    const draft = await currentAction(provider);
+    const token = draft.presentation.token;
+    catalogUnavailable = true;
+    await assert.rejects(provider.listSessions(), error => error.code === 'CATALOG_UNAVAILABLE');
+    await provider.sync(id);
+    const refreshed = await currentAction(provider);
+    assert.equal(refreshed.presentation.token, token);
+    assert.equal(provider.getStatus(id).localInput, true);
+    noMutation(client);
+    await choose(provider, 'Steer', refreshed);
+    assert.deepEqual(client.steers.map(entry => entry.text), ['Keep this exact synthetic draft']);
+    assert.equal(client.starts.length + client.interruptions.length + client.nativeReplies.length, 0);
+    assert.equal(catalogReads, 2);
+    await assert.rejects(choose(provider, 'Steer', refreshed));
+    assert.equal(client.steers.length, 1, 'a stale repeated click cannot replay the draft');
   } finally { await provider.close(); }
 });

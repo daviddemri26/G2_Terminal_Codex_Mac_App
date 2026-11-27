@@ -45,7 +45,7 @@ function setup(options = {}) {
   const client = new Fake();
   const events = [];
   const provider = createDesktopProvider((thread, message) => events.push({ thread, ...message }), {
-    client, store: options.store ?? new DeliveryStore(), skipBuildGuard: true, catalog: async () => [{ id, title: 'Desktop task', cwd: '/test', updated_at: 1 }],
+    client, store: options.store ?? new DeliveryStore(), catalog: options.catalog ?? (async () => [{ id, title: 'Desktop task', cwd: '/test', updated_at: 1 }]),
     readTextFormatting: options.readTextFormatting ?? (() => ({ ...DEFAULT_TEXT_FORMATTING })),
     ...(options.commentarySettleMs ? { commentarySettleMs: options.commentarySettleMs } : {}), ...(options.now ? { now: options.now } : {}), ...(options.statsIntervalMs ? { statsIntervalMs: options.statsIntervalMs } : {}),
   });
@@ -1202,5 +1202,182 @@ test('a Mac answer from a past turn still closes an old glasses question after f
     assert.equal(provider.getStatus(id).state, 'idle');
     await assert.rejects(provider.respondQuestion(id, 'Café', { actionToken: old.presentation.token }), /No supported question/);
     assert.equal(client.replies.length, 0);
+  } finally { await provider.close(); }
+});
+
+test('every repeated prompt synchronization failure ends the glasses spinner without submitting work', async () => {
+  const { provider, client, events } = setup();
+  try {
+    client.current = null;
+    client.follow = async () => { throw Object.assign(new Error('Synthetic snapshot timed out'), { code: 'IPC_SNAPSHOT_TIMEOUT' }); };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      events.length = 0;
+      await assert.rejects(provider.prompt(id, 'Synthetic request that cannot be sent'), /snapshot timed out/);
+      assert.equal(events.filter(event => event.type === 'error').length, 1);
+      for (const state of ['think_end', 'text_end', 'idle']) assert.ok(events.some(event => event.state === state), state);
+      assert.equal(events.at(-1).state, 'idle');
+      assert.equal(provider.getSubscribedSessions()[0].submissionPending, false);
+    }
+    assert.equal(client.starts.length, 0);
+  } finally { await provider.close(); }
+});
+
+test('an initial failed read with no submission allows managed maintenance', async () => {
+  const { provider, client } = setup();
+  try {
+    client.current = null;
+    client.refresh = async () => { throw Object.assign(new Error('Synthetic snapshot timed out'), { code: 'IPC_SNAPSHOT_TIMEOUT' }); };
+    await assert.rejects(provider.watch(id), /snapshot timed out/);
+    const [subscription] = provider.getSubscribedSessions();
+    assert.equal(subscription.status, 'idle');
+    assert.equal(subscription.submissionPending, false);
+    assert.equal(client.starts.length + client.replies.length, 0);
+  } finally { await provider.close(); }
+});
+
+test('a failed refresh of an observed idle task is not an unconfirmed submission', async () => {
+  const { provider, client } = setup();
+  try {
+    await provider.watch(id);
+    client.refresh = async () => { throw Object.assign(new Error('Synthetic snapshot timed out'), { code: 'IPC_SNAPSHOT_TIMEOUT' }); };
+    await assert.rejects(provider.sync(id), /snapshot timed out/);
+    const [subscription] = provider.getSubscribedSessions();
+    assert.equal(subscription.status, 'idle');
+    assert.equal(subscription.submissionPending, false);
+    assert.equal(client.starts.length + client.replies.length, 0);
+  } finally { await provider.close(); }
+});
+
+test('failed request UI settles while last observed active work still protects maintenance', async () => {
+  const { provider, client, events } = setup();
+  try {
+    client.current = state('inProgress', '', 'busy-before-failure');
+    await provider.watch(id);
+    const originalRefresh = client.refresh.bind(client);
+    client.refresh = async () => { throw Object.assign(new Error('Synthetic snapshot timed out'), { code: 'IPC_SNAPSHOT_TIMEOUT' }); };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      events.length = 0;
+      await assert.rejects(provider.prompt(id, 'Do not send against stale native state'), /snapshot timed out/);
+      assert.equal(events.at(-1).state, 'idle', 'the failed client request must settle even with an old busy snapshot');
+      assert.equal(provider.getStatus(id).state, 'idle');
+      const [subscription] = provider.getSubscribedSessions();
+      assert.equal(subscription.status, 'busy', 'actual last-known work still prevents maintenance');
+      assert.equal(subscription.submissionPending, true);
+    }
+    assert.equal(client.starts.length, 0);
+    client.current = state('completed', 'Finished independently on the Mac', 'busy-before-failure');
+    client.refresh = originalRefresh;
+    await provider.sync(id);
+    const [subscription] = provider.getSubscribedSessions();
+    assert.equal(subscription.status, 'idle'); assert.equal(subscription.submissionPending, false);
+  } finally { await provider.close(); }
+});
+
+test('active native state received during failed initial synchronization protects maintenance', async () => {
+  const { provider, client } = setup();
+  try {
+    client.current = state('inProgress', '', 'busy-cached-before-refresh');
+    client.refresh = async () => { throw Object.assign(new Error('Synthetic snapshot timed out'), { code: 'IPC_SNAPSHOT_TIMEOUT' }); };
+    await assert.rejects(provider.watch(id), /snapshot timed out/);
+    const [subscription] = provider.getSubscribedSessions();
+    assert.equal(subscription.status, 'busy'); assert.equal(subscription.submissionPending, true);
+    assert.equal(client.starts.length, 0);
+  } finally { await provider.close(); }
+});
+
+for (const delivery of ['prompt', 'action']) {
+  test(`failed read preserves the real pending ${delivery} delivery maintenance guard`, async () => {
+    const store = new DeliveryStore();
+    if (delivery === 'prompt') store.beginPrompt(id, 'synthetic-unconfirmed-message');
+    else store.beginAction(id, 'synthetic-pending-question', 'synthetic-fingerprint');
+    const { provider, client } = setup({ store });
+    try {
+      client.current = null;
+      client.refresh = async () => { throw Object.assign(new Error('Synthetic snapshot timed out'), { code: 'IPC_SNAPSHOT_TIMEOUT' }); };
+      await assert.rejects(provider.watch(id), /snapshot timed out/);
+      assert.equal(provider.getSubscribedSessions()[0].submissionPending, true);
+      assert.equal(client.starts.length + client.replies.length, 0);
+      if (delivery === 'prompt') assert.ok(store.prompt(id));
+      else assert.ok(store.pendingAction(id, 'synthetic-pending-question', 'synthetic-fingerprint'));
+    } finally { await provider.close(); }
+  });
+}
+
+
+test('fresh task read paths request one refresh without a redundant explicit follow snapshot', async () => {
+  for (const method of ['watch', 'sync', 'getHistory', 'getActions']) {
+    const { provider, client } = setup();
+    try {
+      let refreshes = 0;
+      client.follow = async () => { assert.fail('refresh owns establishing or refreshing the subscription'); };
+      client.refresh = async thread => {
+        refreshes++;
+        client.emit('state', thread, client.current);
+        return { state: client.current };
+      };
+      await provider[method](id);
+      assert.equal(refreshes, 1, method);
+      assert.equal(client.starts.length + client.replies.length, 0);
+    } finally { await provider.close(); }
+  }
+});
+
+test('a known task keeps fresh history and steering when the independent catalog fails', async () => {
+  let catalogUnavailable = false, catalogReads = 0;
+  const { provider, client } = setup({ catalog: async () => {
+    catalogReads++;
+    if (catalogUnavailable) throw new Error('Synthetic catalog unavailable');
+    return [{ id, title: 'Synthetic known task', cwd: '/synthetic', updated_at: 1 }];
+  } });
+  try {
+    client.current = state('inProgress', 'Public work in progress', 'active-task');
+    await provider.watch(id);
+    catalogUnavailable = true;
+    await assert.rejects(provider.listSessions(), error => error.code === 'CATALOG_UNAVAILABLE');
+    let refreshes = 0;
+    const nativeRefresh = client.refresh.bind(client);
+    client.refresh = async thread => { refreshes++; return nativeRefresh(thread); };
+    await provider.sync(id);
+    assert.ok((await provider.getHistory(id)).some(message => message.text.includes('Public work in progress')));
+    assert.deepEqual(await provider.getActions(id), []);
+    await provider.prompt(id, 'Synthetic additional context');
+    assert.equal(catalogReads, 2, 'existing controls do not depend on another catalog read');
+    assert.ok(refreshes >= 5, 'read paths and message preflight still refresh native state');
+    assert.deepEqual(client.starts, [{ thread: id, text: 'Synthetic additional context', steering: true }]);
+  } finally { await provider.close(); }
+});
+
+test('an unseen task still requires catalog admission before native observation or sending', async () => {
+  const { provider, client } = setup({ catalog: async () => { throw new Error('Synthetic catalog unavailable'); } });
+  try {
+    let nativeReads = 0;
+    client.follow = client.refresh = async () => { nativeReads++; assert.fail('unadmitted task reached native observation'); };
+    await assert.rejects(provider.watch(id), error => error.code === 'CATALOG_UNAVAILABLE');
+    await assert.rejects(provider.prompt(id, 'Must not send to an unadmitted task'), error => error.code === 'CATALOG_UNAVAILABLE');
+    assert.equal(nativeReads, 0); assert.equal(client.starts.length, 0);
+    assert.deepEqual(provider.getSubscribedSessions(), []);
+  } finally { await provider.close(); }
+});
+
+test('catalog independence never permits a known task to send against an unavailable native snapshot', async () => {
+  let catalogUnavailable = false, catalogReads = 0;
+  const store = new DeliveryStore();
+  const { provider, client, events } = setup({ store, catalog: async () => {
+    catalogReads++;
+    if (catalogUnavailable) throw new Error('Synthetic catalog unavailable');
+    return [{ id, title: 'Synthetic known task', cwd: '/synthetic', updated_at: 1 }];
+  } });
+  try {
+    client.current = state('inProgress', '', 'active-task');
+    await provider.watch(id);
+    catalogUnavailable = true;
+    client.refresh = async () => { throw Object.assign(new Error('Synthetic native snapshot unavailable'), { code: 'IPC_SNAPSHOT_TIMEOUT' }); };
+    events.length = 0;
+    await assert.rejects(provider.prompt(id, 'Do not use the old active snapshot'), /native snapshot unavailable/);
+    assert.equal(catalogReads, 1);
+    assert.equal(client.starts.length, 0);
+    assert.equal(store.prompt(id), null);
+    assert.equal(events.at(-1).state, 'idle');
+    assert.equal(provider.getSubscribedSessions()[0].status, 'busy', 'last actual native activity still protects maintenance');
   } finally { await provider.close(); }
 });

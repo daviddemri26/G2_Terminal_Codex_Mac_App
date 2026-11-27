@@ -43,9 +43,14 @@ def build(root=ROOT):
     if locked['integrity'] != specification['integrity'] or locked['version'] != specification['version']:
         raise ValueError('The dependency lock does not match the reviewed upstream archive.')
     provider = (root / 'bridge/provider.mjs').read_text()
-    versions = re.findall(r"version:\s*['\"]G2 Desktop Bridge ([^'\"]+)['\"]", provider)
-    if versions != [compatibility['bridgeVersion']]:
-        raise ValueError('The bridge version and compatibility.json disagree.')
+    if (not re.search(r'import\s*\{[^}]*\bBRIDGE_VERSION\b[^}]*\}\s*from\s*[\'\"]\./compatibility\.mjs[\'\"]', provider)
+            or not re.search(r'version:\s*BRIDGE_VERSION\b', provider)
+            or compatibility.get('desktopPolicy') != 'observe'
+            or compatibility['bridgeVersion'] not in compatibility['bridgeVersions']):
+        raise ValueError('The bridge must use the central compatibility policy.')
+    project = json.loads((root / 'package.json').read_text())
+    if project['version'] != compatibility['bridgeVersion'] or lock['packages']['']['version'] != project['version']:
+        raise ValueError('The package versions and compatibility.json disagree.')
     build_dir = root / '.build'
     if build_dir.is_symlink():
         raise ValueError('.build must be a local directory, not a symbolic link.')
@@ -71,12 +76,13 @@ def build(root=ROOT):
         sources.append(root / 'operations/desktop_location.py')
         for source in sources:
             shutil.copy2(source, destination / source.name)
+        shutil.copy2(root / 'compatibility.json', destination / 'compatibility.json')
         # Upstream's postinstall only fixes these prebuilt executables. No package install scripts run.
         for helper in (root / 'node_modules/node-pty/prebuilds').glob('*/spawn-helper'):
             helper.chmod(helper.stat().st_mode | 0o111)
         (temporary / 'node_modules').symlink_to(root / 'node_modules', target_is_directory=True)
         inputs = sources + [root / path for path in (
-            'package-lock.json', 'compatibility.json', 'integration/upstream.json',
+            'package.json', 'package-lock.json', 'compatibility.json', 'integration/upstream.json',
             'integration/even-terminal-0.10.4.patch', 'scripts/build-runtime.py')]
         hashes = {str(path.relative_to(root)): sha256(path) for path in sorted(inputs)}
         fingerprint = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()

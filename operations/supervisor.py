@@ -8,23 +8,22 @@ import signal
 import subprocess
 import time
 
-from common import (BridgeError, DEFAULT_SUPPORT, EXPECTED_BUILD, api, child_environment,
-                    command_output, desktop_build, exclusive_lock, idle, load_config,
+from desktop_location import DESKTOP_CONNECTION_ACTION, desktop_available
+from common import (BridgeError, DEFAULT_SUPPORT, api, child_environment,
+                    desktop_present, exclusive_lock, idle, load_config,
                     pending_delivery, port_available, private_directory, read_json, status,
-                    tailscale_executable, validate_release)
+                    tailscale_address, validate_release)
 
 
 def network_address(config):
     if config.get('network', {}).get('mode') != 'tailscale':
         return 'configured-network'
-    try:
-        executable = tailscale_executable()
-        if executable is None:
-            return None
-        address = command_output([str(executable), 'ip', '-4'], timeout=4).splitlines()[0]
-        return address if address.startswith('100.') else None
-    except (OSError, subprocess.SubprocessError, IndexError):
-        return None
+    return tailscale_address()
+
+
+def native_queue_mode(info):
+    health = info.get('bridgeHealth')
+    return isinstance(health, dict) and health.get('nativeQueueSupported') is True and health.get('nativeQueueEnabled') is True
 
 
 class Supervisor:
@@ -136,19 +135,18 @@ class Supervisor:
                                                 'Inspect the bridge installation before using it.')
                                     break
                                 last_healthy = time.monotonic()
-                                build = desktop_build()
-                                if build is None:
-                                    self.report('waiting_for_desktop', 'The Mac app is unavailable.',
-                                                'Restore the Mac app. The HTTP bridge remains available.')
-                                elif build != manifest['desktopBuild']:
-                                    self.report('desktop_update_required', 'The Mac app version needs compatibility verification.',
-                                        'Keep the app open and update the bridge. The HTTP connection stays available.')
-                                elif not (Path.home() / '.codex/ipc/ipc.sock').exists():
-                                    self.report('waiting_for_desktop', 'The bridge is ready; the Mac app is closed or starting.',
-                                                'Open the Mac app. Your selected task will reconnect automatically.')
-                                elif not available:
-                                    self.report('waiting_for_tailscale', 'The bridge is running; Tailscale is unavailable.',
-                                                'Reconnect Tailscale. Desktop tasks continue running.')
+                                if not available:
+                                    self.report('waiting_for_tailscale', 'The configured network is unavailable.',
+                                                'Reconnect the network to use the glasses.')
+                                elif not desktop_present():
+                                    self.report('waiting_for_desktop', 'A recognized Codex Mac App installation could not be found.',
+                                                'Restore the Codex Mac App. The HTTP bridge remains available.')
+                                elif not desktop_available():
+                                    if native_queue_mode(info):
+                                        self.report('native_queue_mode', 'The bridge is using saved history and queued dictation.')
+                                    else:
+                                        self.report('waiting_for_desktop', 'The Codex Mac App is installed. Its local socket is unreachable.',
+                                                    DESKTOP_CONNECTION_ACTION)
                                 elif network_changed:
                                     self.report('reconnect_pending', 'The network changed while a bridge task is active.',
                                                 'The bridge will reconnect after the active interaction finishes.')

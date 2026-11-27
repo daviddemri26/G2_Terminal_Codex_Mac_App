@@ -95,6 +95,106 @@ test('frame decoder handles fragmentation, multiple frames, and oversized header
   assert.throws(() => decoder.push(header), /frame size/);
 });
 
+test('large fragmented histories and subsequent frames decode with linear copying', () => {
+  // Larger than the former 32 MiB limit, fragmented as a Unix socket stream.
+  const payload = { text: 'é'.repeat(17 * 1024 * 1024) };
+  const frame = encodeFrame(payload);
+  let received = 0;
+  const decoder = new FrameDecoder(value => {
+    if (received++ === 0) assert.equal(value.text, payload.text);
+    else assert.deepEqual(value, { next: true });
+  });
+  const originalConcat = Buffer.concat;
+  let concatenations = 0;
+  Buffer.concat = (...args) => { concatenations++; return originalConcat(...args); };
+  try {
+    for (let offset = 0; offset < frame.length; offset += 16381) decoder.push(frame.subarray(offset, offset + 16381));
+    decoder.push(encodeFrame({ next: true }));
+  } finally { Buffer.concat = originalConcat; }
+  assert.equal(received, 2);
+  // Only encodeFrame for the trailing message concatenates, never the reader.
+  assert.equal(concatenations, 1);
+  assert.equal(decoder.body, null);
+});
+
+test('initial and concurrent refreshes share a snapshot without duplicate large histories', async () => {
+  const desktop = new FakeDesktop(); const client = desktop.client({ reconnectDelays: [] });
+  try {
+    await Promise.all([client.refresh(THREAD), client.refresh(THREAD)]);
+    const snapshots = () => desktop.messages.filter(m => m.type === 'broadcast' && m.params.following).length;
+    assert.equal(snapshots(), 1);
+    await Promise.all([client.refresh(THREAD), client.refresh(THREAD), client.refresh(THREAD)]);
+    assert.equal(snapshots(), 2);
+  } finally { await client.close(); }
+});
+
+test('a timed out refresh invalidates cached authority and a later snapshot recovers', async () => {
+  const desktop = new FakeDesktop(); const client = desktop.client({ timeoutMs: 20, reconnectDelays: [] });
+  try {
+    await client.follow(THREAD); desktop.autoSnapshots = false;
+    await assert.rejects(client.refresh(THREAD), { code: 'IPC_SNAPSHOT_TIMEOUT' });
+    assert.equal(client.getState(THREAD), null);
+    desktop.autoSnapshots = true;
+    assert.ok((await client.refresh(THREAD)).state);
+    assert.equal(desktop.messages.filter(m => m.method === 'thread-follower-start-turn').length, 0);
+  } finally { await client.close(); }
+});
+
+test('a lost shared snapshot expires all later waiters and permits a fresh request', async () => {
+  const desktop = new FakeDesktop(); const client = desktop.client({ reconnectDelays: [] });
+  try {
+    await client.follow(THREAD); desktop.autoSnapshots = false;
+    const original = assert.rejects(client._requestSnapshot(THREAD, { timeoutMs: 20 }), { code: 'IPC_SNAPSHOT_TIMEOUT' });
+    let laterSettled = false;
+    const later = assert.rejects(client._requestSnapshot(THREAD, { timeoutMs: 1000 }), { code: 'IPC_SNAPSHOT_TIMEOUT' })
+      .then(() => { laterSettled = true; });
+    await original; await tick();
+    assert.equal(laterSettled, true, 'a later caller cannot extend the original snapshot deadline');
+    await later;
+    assert.equal(client.snapshotWaiters.has(THREAD), false);
+    desktop.autoSnapshots = true;
+    assert.ok((await client.refresh(THREAD)).state);
+    assert.equal(desktop.messages.filter(m => m.type === 'broadcast' && m.params.following).length, 3);
+    assert.equal(desktop.messages.some(m => m.method === 'thread-follower-start-turn'), false);
+  } finally { await client.close(); }
+});
+
+test('a shorter secondary snapshot timeout leaves the original request pending', async () => {
+  const desktop = new FakeDesktop(); const client = desktop.client({ reconnectDelays: [] });
+  try {
+    await client.follow(THREAD); desktop.autoSnapshots = false;
+    const original = client._requestSnapshot(THREAD, { timeoutMs: 1000 });
+    await assert.rejects(client._requestSnapshot(THREAD, { timeoutMs: 10 }), { code: 'IPC_SNAPSHOT_TIMEOUT' });
+    assert.equal(client.snapshotWaiters.get(THREAD)?.size, 1);
+    desktop.revision++;
+    desktop.snapshot();
+    assert.ok((await original).synced);
+    assert.equal(desktop.messages.filter(m => m.type === 'broadcast' && m.params.following).length, 2);
+  } finally { await client.close(); }
+});
+
+test('patches after a timed out snapshot cannot restore authority or publish healthy state', async () => {
+  const desktop = new FakeDesktop(); const client = desktop.client({ timeoutMs: 20, reconnectDelays: [] });
+  const states = [], health = [];
+  client.on('state', (_id, state) => states.push(state));
+  client.on('health', observation => health.push(observation));
+  try {
+    await client.follow(THREAD); desktop.autoSnapshots = false;
+    await assert.rejects(client.refresh(THREAD), { code: 'IPC_SNAPSHOT_TIMEOUT' });
+    states.length = 0; health.length = 0;
+    desktop.broadcast({ type: 'patches', baseRevision: 1, revision: 2,
+      patches: [{ op: 'replace', path: ['title'], value: 'Must wait for snapshot' }] });
+    assert.equal(client.getState(THREAD), null);
+    assert.equal(states.length, 0); assert.equal(health.length, 0);
+    assert.equal(desktop.messages.filter(m => m.type === 'broadcast' && m.params.following).length, 3);
+    desktop.state.title = 'Fresh snapshot'; desktop.revision = 2;
+    desktop.snapshot(); await tick();
+    assert.equal(client.getState(THREAD).title, 'Fresh snapshot');
+    assert.equal(states.length, 1);
+    assert.equal(desktop.messages.some(m => m.method === 'thread-follower-start-turn'), false);
+  } finally { await client.close(); }
+});
+
 test('Immer patches preserve array splice semantics without mutating input or traversing prototypes', () => {
   const original = { id: THREAD, values: ['a', 'c'], text: '' };
   const changed = applyPatches(original, [
@@ -152,7 +252,7 @@ test('follower refuses ownership, validates broadcast identity, and passively de
     socket.fromDesktop({ type: 'client-discovery-request', requestId: 'probe', request: { method: 'thread-owner-discovery' } });
     assert.deepEqual(desktop.messages.at(-1).response, { canHandle: false });
     const changes = { type: 'snapshot', revision: 9, conversationState: { ...desktop.state, title: 'Wrong' } };
-    for (const overrides of [{ sourceClientId: 'intruder' }, { version: 10 }, { targetClientIds: ['someone-else'] },
+    for (const overrides of [{ sourceClientId: 'intruder' }, { targetClientIds: ['someone-else'] },
       { params: { conversationId: THREAD, hostId: 'remote', change: changes } }]) desktop.broadcast(changes, socket, overrides);
     assert.equal(client.getState(THREAD).title, 'Synthetic task');
     client.unfollow(THREAD);
@@ -818,3 +918,73 @@ test('async action fingerprints distinguish a reused item ID on a different sour
     assert.equal(mutations(desktop).length, 0);
   } finally { await client.close(); }
 });
+
+
+test('future additive stream versions remain readable without changing mutation versions', async () => {
+  const desktop = new FakeDesktop(), client = desktop.client();
+  const health = []; client.on('health', observation => health.push(observation));
+  try {
+    await client.follow(THREAD);
+    const futureState = { ...desktop.state, title: 'Future compatible task', extraFutureField: { enabled: true } };
+    desktop.broadcast({ type: 'snapshot', revision: 2, conversationState: futureState, extraFutureField: true }, undefined, { version: 900 });
+    assert.equal(client.getState(THREAD).title, 'Future compatible task');
+    desktop.broadcast({ type: 'patches', revision: 3, baseRevision: 2, patches: [{ op: 'replace', path: ['title'], value: 'Still readable' }] }, undefined, { version: 901 });
+    assert.equal(client.getState(THREAD).title, 'Still readable');
+    assert.deepEqual(health.at(-1), { id: 'history', state: 'healthy' });
+    assert.equal(desktop.messages.some(message => /^thread-follower-/.test(message.method)), false);
+  } finally { await client.close(); }
+});
+
+test('malformed correlated stream state surfaces a read fault and later compatible state recovers', async () => {
+  const desktop = new FakeDesktop(), client = desktop.client();
+  const health = [], errors = [];
+  client.on('health', observation => health.push(observation)); client.on('error', error => errors.push(error));
+  try {
+    await client.follow(THREAD); desktop.autoSnapshots = false;
+    const refresh = client.refresh(THREAD); await tick();
+    desktop.broadcast({ type: 'snapshot', revision: 2, conversationState: { ...desktop.state, turns: 'unsupported' } }, undefined, { version: 500 });
+    await assert.rejects(refresh, error => error.code === 'IPC_STATE_FORMAT');
+    assert.equal(client.getState(THREAD), null, 'stale data cannot authorize a mutation');
+    assert.equal(errors.at(-1).code, 'IPC_STATE_FORMAT');
+    assert.deepEqual(health.at(-1), { id: 'history', state: 'error' });
+    assert.equal(desktop.messages.some(message => /^thread-follower-/.test(message.method)), false);
+    desktop.revision = 3; desktop.snapshot(undefined, { version: 501 });
+    assert.ok(client.getState(THREAD));
+    assert.deepEqual(health.at(-1), { id: 'history', state: 'healthy' });
+  } finally { await client.close(); }
+});
+
+test('unrelated malformed frames cannot poison a followed task health observation', async () => {
+  const desktop = new FakeDesktop(), client = desktop.client();
+  const health = []; client.on('health', observation => health.push(observation));
+  try {
+    await client.follow(THREAD); health.length = 0;
+    for (const overrides of [{ sourceClientId: 'unrelated-owner' }, { targetClientIds: ['unrelated-client'] }]) {
+      desktop.broadcast({ type: 'future-unknown-change', revision: 2 }, undefined, overrides);
+    }
+    assert.ok(client.getState(THREAD)); assert.deepEqual(health, []);
+    desktop.broadcast({ type: 'future-unknown-change', revision: 2 });
+    assert.equal(client.getState(THREAD), null);
+    assert.deepEqual(health, [{ id: 'history', state: 'error' }]);
+  } finally { await client.close(); }
+});
+
+
+for (const malformed of ['missing-entity', 'array-map', 'array-turn']) {
+  test(`malformed canonical history ${malformed} cannot become an empty healthy task or authorize sending`, async () => {
+    const desktop = new FakeDesktop(), client = desktop.client();
+    const health = []; client.on('health', observation => health.push(observation));
+    try {
+      await client.follow(THREAD);
+      const history = desktop.state.turnHistory.history;
+      if (malformed === 'missing-entity') delete history.entitiesByKey['turn:turn-1'];
+      if (malformed === 'array-map') history.entitiesByKey = [];
+      if (malformed === 'array-turn') history.entitiesByKey['turn:turn-1'] = [];
+      desktop.revision++;
+      await assert.rejects(client.startTurn(THREAD, 'Must not send'), error => error.code === 'IPC_STATE_FORMAT');
+      assert.equal(client.getState(THREAD), null);
+      assert.deepEqual(health.at(-1), { id: 'history', state: 'error' });
+      assert.equal(desktop.messages.some(message => /^thread-follower-/.test(message.method)), false);
+    } finally { await client.close(); }
+  });
+}

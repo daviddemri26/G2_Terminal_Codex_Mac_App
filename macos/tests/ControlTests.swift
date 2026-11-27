@@ -18,6 +18,67 @@ enum ControlTests {
         """
         let starting = try JSONDecoder().decode(BridgeSnapshot.self, from: Data(fixture.utf8))
         try require(!starting.isReady, "A loaded service must not be shown as ready while starting")
+        try require(starting.services == nil && starting.desktopVersion == nil && starting.reviewedDesktop == nil,
+            "Older controller responses must decode without service or version metadata")
+        try require(starting.desktopVersionLabel == "Version not reported", "Missing version metadata must be described honestly")
+
+        func status(_ changes: [String: Any]) throws -> BridgeSnapshot {
+            var fields = try JSONSerialization.jsonObject(with: Data(fixture.utf8)) as! [String: Any]
+            fields.merge(changes) { _, value in value }
+            return try JSONDecoder().decode(BridgeSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let future = try status(["state": "ready", "desktopCompatible": false, "reviewedDesktop": false,
+            "desktopVersion": "99.1000.12345", "desktopBuild": "99999"])
+        try require(future.isReady && future.title == "Bridge is ready", "A new Mac App version alone must not make a ready connection unavailable")
+        try require(future.desktopVersionLabel == "99.1000.12345 · build 99999", "Display the actual reported version and build")
+        let unavailable = try status(["state": "ready", "desktopAvailable": false, "reviewedDesktop": false])
+        try require(!unavailable.isReady, "Version independence must not hide an unavailable desktop connection")
+        let queued = try status(["state": "native_queue_mode", "desktopAvailable": false])
+        try require(queued.title == "Queued dictation enabled" && !queued.isReady,
+                    "Queue mode has a separate status from a complete live connection")
+        let disconnected = try status(["state": "waiting_for_desktop", "desktopAvailable": false,
+            "desktopVersion": "99.1000.12345", "reviewedDesktop": false])
+        try require(disconnected.desktopBuildNote == "Check Desktop protocol in Service checks",
+            "A different build cannot establish that desktop functions are available")
+        let blocked = try status(["state": "desktop_update_required", "reviewedDesktop": false])
+        try require(!blocked.isReady, "A controller that reports a blocked state must not be presented as ready")
+
+        let checkedAt = "2026-09-24T12:00:00.250Z"
+        func row(_ id: String, _ state: String, _ timestamp: Any = NSNull()) -> [String: Any] {
+            ["id": id, "label": id, "state": state, "detail": "Synthetic service detail", "checkedAt": timestamp]
+        }
+        let mixed = try status(["services": [row("runtime", "healthy", checkedAt), row("network", "error"),
+            row("glasses", "unknown"), row("version", "info"), row("future", "new-state")]])
+        try require(mixed.services?.map(\.state.label) == ["Working", "Needs attention", "Not checked", "Information", "Not checked"],
+            "Mixed service states and future states must remain distinct and readable")
+        try require(mixed.services?.first?.checkedDate != nil && mixed.services?[2].checkedDate == nil,
+            "Decode fractional timestamps while keeping unverified device checks undated")
+        let observedFailure = try status(["state": "ready", "safeToChange": true,
+            "services": [row("ipc", "error", checkedAt)]])
+        try require(!observedFailure.isReady && observedFailure.title == "Some services need attention" && observedFailure.safeToChange,
+            "A real service failure must be visible without introducing a feature or maintenance gate")
+        try require(blocked.desktopBuildNote?.contains("version lock") == true,
+            "Legacy runtime version locks must not claim that all functions remain available")
+
+        var cache = DiagnosticServiceCache()
+        let checkedDate = mixed.services!.first!.checkedDate!
+        cache.record(mixed, now: checkedDate)
+        let poll = try status(["services": [row("runtime", "unknown"), row("glasses", "unknown")]])
+        try require(cache.services(for: poll, now: checkedDate.addingTimeInterval(30))?.first?.state == .healthy,
+            "Polling must preserve a recent completed integrity check")
+        try require(cache.services(for: poll, now: checkedDate.addingTimeInterval(30))?[1].state == .unknown,
+            "A cached integrity check must never imply phone or glasses validation")
+        let currentError = try status(["services": [row("runtime", "error")]])
+        try require(cache.services(for: currentError, now: checkedDate.addingTimeInterval(30))?.first?.state == .error,
+            "A current runtime error must override prior successful diagnostics")
+        try require(cache.services(for: poll, now: checkedDate.addingTimeInterval(301))?.first?.state == .unknown,
+            "Integrity results must expire after five minutes")
+        let upgraded = try status(["bridgeVersion": "0.9.0", "services": [row("runtime", "unknown")]])
+        try require(cache.services(for: upgraded, now: checkedDate.addingTimeInterval(30))?.first?.state == .unknown,
+            "Integrity results must not carry over to a different bridge release")
+        cache.clear()
+        try require(cache.services(for: poll, now: checkedDate.addingTimeInterval(30))?.first?.state == .unknown,
+            "Lifecycle actions must invalidate prior integrity results")
         let stopped = fixture.replacingOccurrences(of: "\"running\":true", with: "\"running\":false").replacingOccurrences(of: "\"state\":\"starting\"", with: "\"state\":\"stopped\"")
         let stoppedState = try JSONDecoder().decode(BridgeSnapshot.self, from: Data(stopped.utf8))
         try require(stoppedState.title == "Bridge is stopped", "Stopped label must not claim a ready bridge")
@@ -54,6 +115,6 @@ enum ControlTests {
             try require(error.localizedDescription.contains("uncertain"), "Timeout must describe the uncertain outcome")
             try require(Date().timeIntervalSince(before) < 4, "Timeout must terminate the request promptly")
         }
-        print("Passed: readiness, stopped state, safe errors, JSON input, large output, bounded timeout.")
+        print("Passed: readiness, future Mac App versions, service states, diagnostic freshness, older responses, stopped state, safe errors, JSON input, large output, bounded timeout.")
     }
 }

@@ -52,15 +52,7 @@ def existing_config(path):
 def network_address(config, node=None):
     mode = config.get('network', {}).get('mode', 'tailscale')
     if mode == 'tailscale':
-        try:
-            executable = common.tailscale_executable()
-            if executable is None:
-                return None
-            output = common.command_output([str(executable), 'ip', '-4'], timeout=5)
-            address = ipaddress.IPv4Address(output.splitlines()[0])
-            return str(address) if address in ipaddress.IPv4Network('100.64.0.0/10') else None
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-            return None
+        return common.tailscale_address()
     if mode not in ('lan', 'interface') or node is None:
         return None
     # Use Node's interface order, matching the pinned upstream resolver. Built-in
@@ -90,8 +82,8 @@ def inspect(support=common.DEFAULT_SUPPORT, config_path=common.DEFAULT_CONFIG, s
     requirements = []
     def requirement(identifier, title, ready, message):
         requirements.append({'id': identifier, 'title': title, 'ready': bool(ready), 'message': message})
-    requirement('desktop', 'Codex Mac app', common.desktop_build() == common.EXPECTED_BUILD,
-        'Reviewed: Codex ' + common.EXPECTED_BUILD['CFBundleShortVersionString'] + ' (build ' + common.EXPECTED_BUILD['CFBundleVersion'] + ').')
+    requirement('desktop', 'Codex Mac App', common.desktop_build() is not None or common.desktop_present(),
+        'A recognized Codex Mac App is required. App updates are observed without a version lock.')
     try:
         available = common.command_output(['/usr/bin/python3', '--version']).startswith('Python 3.')
     except (OSError, subprocess.SubprocessError):

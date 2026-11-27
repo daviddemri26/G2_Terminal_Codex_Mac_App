@@ -86,6 +86,39 @@ are removed from replay. Accepted ordinary Mac steering messages are displayed
 once by their native identity. This keeps the bridge's menus aligned with work
 and answers entered through the native apps.
 
+The catalog is read directly from the local task index with Node's SQLite API in
+read-only mode. It admits eligible new task subscriptions; an existing
+subscription does not need another catalog read to use its controls. Fresh
+native state remains the authority for every prompt, steering request, and
+answer. Catalog errors use a fixed public message without local database paths.
+
+When the desktop socket is missing or refuses a connection, a paired client
+can open saved messages for an eligible local conversation. The reader checks
+the account and conversation identity in the index and in the local session
+file. It projects completed public user and assistant text from a bounded
+portion of the file. It omits tools, reasoning and native action data.
+Old or ambiguous storage formats can make saved history unavailable.
+
+A saved-history view suppresses live event replay and interactive controls.
+Reopening the conversation requests fresh native state. When the Mac owner
+enables native dictation, the provider can submit text in eligible chats through
+the signed Codex Mac App utility. It opens the selected chat with its documented
+deep link. The utility runs a short stdio session and requests queue listing and
+one queue insertion. The open Mac App consumes queued messages for loaded idle
+chats. Each submit reserves a unique identifier in the delivery journal before
+writing. A native queue acknowledgment records admission. A completed user
+item carrying the same identifier in the same chat confirms delivery. The
+provider never retries an uncertain insertion. Approvals, steering and
+interruptions continue to require the live desktop connection.
+
+For legacy histories the bridge can request public chat items from the signed
+app service instead of decoding the transcript. For histories with creator
+metadata, the service must confirm both the active user and workspace. For a
+user-created fork the native chat must identify the same parent that the bridge
+verified locally. Tools, internal messages and control frames are excluded
+from the glasses view. Older local chats without creator metadata require the
+owner's separate shared-history preference.
+
 ## Lifecycle and delivery
 
 The LaunchAgent starts at graphical login when enabled. The supervisor waits for
@@ -93,6 +126,9 @@ the configured network, checks the selected release, and starts only its HTTP
 child. It can restart that child after failure while leaving the Mac task engine
 alone. Network address changes are deferred until the bridge is idle and no
 delivery is pending. The service cannot keep the Mac awake or run before login.
+Its LaunchAgent uses the `Interactive` process type because phone/glasses
+requests need timely responses. Ownership checks also recognize the exact
+previous `Background` registration so managed updates can replace it safely.
 
 The reviewed network probe watches Tailscale. Existing LAN/interface modes use
 Even Terminal's own resolver; they are shown as configured rather than independently
@@ -105,7 +141,20 @@ unconfirmed delivery may be active. A completed task may remain open on the
 glasses; an idle event-stream connection alone does not block maintenance.
 
 The desktop adapter uses private IPC, including the local socket at
-`~/.codex/ipc/ipc.sock`. The supported app build is explicit in
-`compatibility.json`. This protocol can change after an app update. Unsupported
-actions fail closed and remain available through the Mac App where appropriate;
-see the detailed [client contract](../client-contract/README.md).
+`~/.codex/ipc/ipc.sock`. `compatibility.json` is the source for release versions,
+the recorded desktop baseline, protocol method versions, and the nonblocking
+desktop policy. Builds package copies beside the runtime and operations helpers
+and in the native app; installed copies are never edited manually.
+
+Desktop versions do not authorize or disable functions. The adapter attempts
+existing methods and checks response identity and structure. Compatible stream
+updates with a newer version can still be consumed; malformed state is reported.
+Protocol failures do not trigger blind retries of messages or approvals. The
+[client contract](../client-contract/README.md) continues to apply.
+
+The authenticated info response includes sanitized observations for connection,
+catalogue, history, messages, steering, questions, approvals, interruption, and
+queue. Read-only probes check connection and catalogue only. Other functions
+become checked through ordinary use, and observations reset on reconnect or a
+desktop build change. No health probe creates a task or sends a prompt. The
+control UI keeps unobserved features and physical glasses connectivity explicit.

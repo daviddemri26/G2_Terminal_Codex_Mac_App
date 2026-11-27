@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,14 +14,14 @@ import tempfile
 import time
 import urllib.request
 from desktop_location import desktop_build as installed_desktop_build
+from desktop_location import desktop_present
+from compatibility import EXPECTED_BUILD, EXPECTED_NODE_VERSION
 
 LABEL = 'com.evencodex.desktop-bridge'
 DEFAULT_SUPPORT = Path.home() / 'Library/Application Support/EvenCodexBridge'
 DEFAULT_SOURCE = Path('/opt/homebrew/lib/node_modules/@evenrealities/even-terminal')
 DEFAULT_CONFIG = Path.home() / '.even-terminal/config.json'
 APP_INFO = Path('/Applications/ChatGPT.app/Contents/Info.plist')
-EXPECTED_BUILD = {'CFBundleShortVersionString': '26.915.31945', 'CFBundleVersion': '9922'}
-EXPECTED_NODE_VERSION = 'v26.9.0'
 RUNTIME_PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
 
 
@@ -209,6 +210,25 @@ def tailscale_executable(launchers=None, applications=None):
     return None
 
 
+def tailscale_address():
+    """Return the Tailscale IPv4 address only when the HTTP child can bind to it."""
+    try:
+        executable = tailscale_executable()
+        if executable is None:
+            return None
+        output = command_output([str(executable), 'ip', '-4'], timeout=4)
+        address = ipaddress.IPv4Address(output.splitlines()[0])
+        if address not in ipaddress.IPv4Network('100.64.0.0/10'):
+            return None
+        # A stopped VPN can still report its cached address. Probe a temporary
+        # port without listening or taking the bridge's configured port.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((str(address), 0))
+        return str(address)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
 def command_environment():
     """No inherited Node, Python, loader, proxy, or shell startup overrides."""
     keep = ('HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE')
@@ -280,10 +300,13 @@ def status(support, code, detail, action='', **extra):
 
 def make_plist(support, python):
     support = Path(support).resolve()
+    # This service relays foreground user interactions from the phone/glasses.
+    # Background scheduling also throttles its children and can expire a short
+    # request deadline before a read-only helper receives enough CPU or I/O.
     return {'Label': LABEL,
         'ProgramArguments': [str(python), str(support / 'operations/supervisor.py'), '--support', str(support)],
         'WorkingDirectory': str(support), 'RunAtLoad': True, 'KeepAlive': True,
-        'ThrottleInterval': 30, 'ExitTimeOut': 15, 'ProcessType': 'Background',
+        'ThrottleInterval': 30, 'ExitTimeOut': 15, 'ProcessType': 'Interactive',
         'LimitLoadToSessionType': 'Aqua', 'Umask': 0o077,
         'EnvironmentVariables': {'PATH': RUNTIME_PATH, 'PYTHONDONTWRITEBYTECODE': '1'},
         'StandardOutPath': '/dev/null', 'StandardErrorPath': '/dev/null'}

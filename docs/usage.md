@@ -36,6 +36,18 @@ Closing the window or choosing Quit Even Terminal for Codex Mac App leaves the s
 the Dock icon again to reopen the window. The window does not need to stay open
 for the glasses to work.
 
+## Service checks
+
+On Overview, **Service checks** lists each local service and observed function.
+**Working** means a check or ordinary use succeeded; **Needs attention** means
+an observed failure; **Not checked** means no result is available. A new Codex
+Mac App version is informational and does not disable features. Connection and
+catalogue checks run without prompts; messages, steering, and replies are
+observed during actual use. **Check services** also verifies installed files.
+After reconnection, functions return to Not checked until observed again.
+The runtime integrity result stays visible for up to five minutes for the same
+bridge version, with its check time. A new failure always takes priority.
+
 ## Text
 
 Message timestamps use `[2s]` or `[54s]` below one minute, then `[1:04]` or
@@ -114,6 +126,48 @@ approval must be answered before queued work can proceed. If delivery is uncerta
 inspect the task on the Mac or in Remote: the bridge will not automatically retry
 that message. Queue entries remain saved across restarts. Finish or clear the
 queue before disruptive maintenance; even a paused queue protects its saved work.
+
+## Dictation in an existing chat
+
+Open the chat you want in Even Terminal and dictate normally. Keep Codex Mac
+App open on the Mac. Sending can navigate a Mac App window to the selected chat.
+**Queued in Codex Mac App** means the Mac accepted the dictation. **Message
+received in the Mac conversation** means the bridge found that exact user
+message in the chat. A busy chat can finish its current response first.
+If delivery is unconfirmed, check the selected chat before dictating again.
+
+The Mac owner can enable dictation once for existing eligible local chats.
+Run the following from the repository after installing bridge 0.4.6.
+
+```sh
+python3 operations/native_queue.py enable --all-chats
+```
+
+Use `disable --all-chats` to turn it off. The same selection rules apply across
+projects. The bridge verifies the signed app, the chat identity and the account
+for each send. Older shared records that omit the account identity can show
+as unavailable. Questions, approvals and steering require live desktop controls.
+
+With bridge 0.4.7 or later, the owner can use
+`enable --all-chats --include-shared` to include older chats that Codex makes
+visible across accounts in the same macOS user session. Use
+`enable --all-chats` again to limit dictation to chats with matching creator
+identities. Sending adds the message to the selected chat's existing history.
+
+### When dictation opens and stays blank
+
+In Terminal, hold the touch control while speaking. The paired Even client
+records speech and supplies text to the Mac. In **Overview → Service checks**,
+**Dictation reaching the Mac** shows when the bridge last received a prompt
+and whether it contained text. This observation starts over with the service.
+It cannot measure the microphone or reveal what was said.
+
+To isolate speech capture, select the glasses microphone and the same input
+language in Even's Translate feature. If it also stays blank, compare the phone
+microphone in the same feature. When Translate transcribes successfully but
+Terminal stays blank, test the selected chat again with the Even app open.
+[Even Terminal gestures](https://www.evenrealities.com/terminal) ·
+[Even microphone diagnostics](https://support.evenrealities.com/hc/en-us/articles/17206473148815-Voice-Features-Do-Not-Work-with-the-G2-Microphone)
 
 ## Reopening a conversation and New session
 

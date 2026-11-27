@@ -24,7 +24,7 @@ class BuildTests(unittest.TestCase):
         shutil.copy2(ROOT / 'operations/desktop_location.py', self.root / 'operations/desktop_location.py')
         (self.root / 'scripts').mkdir()
         shutil.copy2(ROOT / 'scripts/build-runtime.py', self.root / 'scripts/build-runtime.py')
-        for name in ('package-lock.json', 'compatibility.json'):
+        for name in ('package.json', 'package-lock.json', 'compatibility.json'):
             shutil.copy2(ROOT / name, self.root / name)
         self.vendor = self.root / 'node_modules/@evenrealities/even-terminal'
         shutil.copytree(ROOT / 'node_modules/@evenrealities/even-terminal', self.vendor)
@@ -49,6 +49,9 @@ class BuildTests(unittest.TestCase):
                     path = second / 'dist/desktop-bridge' / Path(relative).name
                     self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), expected, relative)
         for path in (second / 'dist/desktop-bridge').iterdir():
+            if path.name == 'compatibility.json':
+                self.assertEqual(path.read_bytes(), (self.root / 'compatibility.json').read_bytes())
+                continue
             folder = 'operations' if path.name == 'desktop_location.py' else 'bridge'
             self.assertEqual(path.read_bytes(), (self.root / folder / path.name).read_bytes())
         self.assertFalse(any('.test.' in p.name for p in (second / 'dist/desktop-bridge').iterdir()))
@@ -72,6 +75,15 @@ class BuildTests(unittest.TestCase):
         path.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, 'lock does not match'):
             builder.build(self.root)
+
+    def test_policy_version_drift_rejected_before_output(self):
+        path = self.root / 'package.json'
+        data = json.loads(path.read_text())
+        data['version'] = '99.0.0'
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'versions and compatibility'):
+            builder.build(self.root)
+        self.assertFalse((self.root / '.build/runtime').exists())
 
 
 if __name__ == '__main__':

@@ -1,3 +1,4 @@
+import { IPC_VERSIONS } from './compatibility.mjs';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -10,21 +11,9 @@ import net from 'node:net';
 // This is a follower only: it never creates a router, resumes an app-server
 // writer or replays a submitted message/action. Actions require an explicit
 // selection bound to a freshly checked request ID and fingerprint.
-export const VERSIONS = Object.freeze({
-  'thread-owner-discovery': 1,
-  'thread-stream-following-changed': 1,
-  'thread-stream-state-changed': 11,
-  'thread-follower-start-turn': 2,
-  'thread-follower-load-complete-history': 1,
-  'thread-follower-interrupt-turn': 4,
-  'thread-follower-steer-turn': 1,
-  'thread-follower-submit-user-input': 1,
-  'thread-follower-command-approval-decision': 1,
-  'thread-follower-file-approval-decision': 1,
-  'thread-follower-permissions-request-approval-response': 1,
-  'thread-follower-submit-mcp-server-elicitation-response': 1,
-});
-export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
+export const VERSIONS = IPC_VERSIONS;
+// Match the native router's bounded frame size; long tasks can exceed 32 MiB.
+export const MAX_FRAME_BYTES = 256 * 1024 * 1024;
 const BAD_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const TERMINAL = new Set(['completed', 'failed', 'interrupted']);
 
@@ -50,16 +39,32 @@ export class FrameDecoder {
   constructor(onMessage, maxBytes = MAX_FRAME_BYTES) {
     this.onMessage = onMessage;
     this.maxBytes = maxBytes;
-    this.buffer = Buffer.alloc(0);
+    this.header = Buffer.alloc(4);
+    this.headerBytes = 0;
+    this.body = null;
+    this.bodyBytes = 0;
   }
   push(chunk) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    while (this.buffer.length >= 4) {
-      const size = this.buffer.readUInt32LE(0);
-      if (!size || size > this.maxBytes) throw new DesktopIpcError('Invalid IPC frame size', { code: 'IPC_FRAME_LIMIT' });
-      if (this.buffer.length < size + 4) return;
-      const body = this.buffer.subarray(4, size + 4);
-      this.buffer = this.buffer.subarray(size + 4);
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.body === null) {
+        const count = Math.min(4 - this.headerBytes, chunk.length - offset);
+        chunk.copy(this.header, this.headerBytes, offset, offset + count);
+        offset += count; this.headerBytes += count;
+        if (this.headerBytes < 4) return;
+        const size = this.header.readUInt32LE(0);
+        if (!size || size > this.maxBytes) throw new DesktopIpcError('Invalid IPC frame size', { code: 'IPC_FRAME_LIMIT' });
+        // Allocate once, then copy each fragment once. Concatenating every
+        // fragment repeatedly copies long histories and starves later frames.
+        this.body = Buffer.allocUnsafe(size);
+        this.bodyBytes = 0;
+      }
+      const count = Math.min(this.body.length - this.bodyBytes, chunk.length - offset);
+      chunk.copy(this.body, this.bodyBytes, offset, offset + count);
+      offset += count; this.bodyBytes += count;
+      if (this.bodyBytes < this.body.length) return;
+      const body = this.body;
+      this.body = null; this.bodyBytes = 0; this.headerBytes = 0;
       const message = JSON.parse(body.toString('utf8'));
       if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Invalid IPC message');
       this.onMessage(message);
@@ -450,6 +455,24 @@ function observedActionResolution(state, action, { expectedAnswers, expectedAsyn
   return { resolution: 'request-resolved' };
 }
 
+function compatibleState(state, threadId) {
+  if (!state || typeof state !== 'object' || Array.isArray(state) || state.id !== threadId) return false;
+  if (!Array.isArray(state.turns) && state.turnHistory?.kind !== 'canonical') return false;
+  if (['turns', 'requests', 'unconfirmedTurnSubmissions'].some(key => state[key] != null && !Array.isArray(state[key]))) return false;
+  if (state.turnHistory?.kind === 'canonical') {
+    const history = state.turnHistory.history;
+    if (!history || !Array.isArray(history.islands) || !history.entitiesByKey ||
+      typeof history.entitiesByKey !== 'object' || Array.isArray(history.entitiesByKey)) return false;
+    if (history.islands.some(island => !island || !Array.isArray(island.entries) || island.entries.some(entry =>
+      !entry || typeof entry.value !== 'string' || !Object.hasOwn(history.entitiesByKey, entry.value) ||
+      !history.entitiesByKey[entry.value] || typeof history.entitiesByKey[entry.value] !== 'object' || Array.isArray(history.entitiesByKey[entry.value])))) return false;
+  }
+  try {
+    return canonicalTurns(state).every(turn => turn && typeof turn === 'object' && !Array.isArray(turn)
+      && (turn.items == null || (Array.isArray(turn.items) && turn.items.every(item => item && typeof item === 'object'))));
+  } catch { return false; }
+}
+
 function isMutation(method) {
   return method.startsWith('thread-follower-') && method !== 'thread-follower-load-complete-history';
 }
@@ -516,7 +539,7 @@ export class DesktopIpcClient extends EventEmitter {
         const onClose = () => { cleanup(); reject(new Error('Desktop IPC closed before connection')); };
         socket.once('connect', onConnect); socket.once('error', onError); socket.once('close', onClose);
       });
-      const response = await this._request('initialize', { clientType: 'even-g2-bridge' }, { version: 0 });
+      const response = await this._request('initialize', { clientType: 'even-g2-bridge' }, { version: VERSIONS.initialize });
       if (typeof response.result?.clientId !== 'string' || !response.result.clientId) throw new Error('Desktop IPC initialization returned no client ID');
       if (this.socket !== socket || !socket.writable || this.closed) throw new DesktopIpcError('Desktop IPC closed during initialization', { code: 'IPC_DISCONNECTED' });
       this.clientId = response.result.clientId;
@@ -581,12 +604,16 @@ export class DesktopIpcClient extends EventEmitter {
   }
 
   async refresh(threadId) {
-    await this.follow(threadId);
+    // An initial follow already waits for a new snapshot. Do not immediately
+    // request the same potentially large history a second time.
+    const alreadySynced = this.connected && this.entries.get(threadId)?.synced;
+    const entry = await this.follow(threadId);
+    if (!alreadySynced) return entry;
     return this._requestSnapshot(threadId);
   }
 
   _followingBroadcast(threadId, owner, following) {
-    this._send({ type: 'broadcast', method: 'thread-stream-following-changed', version: 1, sourceClientId: this.clientId,
+    this._send({ type: 'broadcast', method: 'thread-stream-following-changed', version: VERSIONS['thread-stream-following-changed'], sourceClientId: this.clientId,
       targetClientIds: [owner], params: { conversationId: threadId, hostId: 'local', following } });
   }
 
@@ -594,14 +621,21 @@ export class DesktopIpcClient extends EventEmitter {
     const entry = this.entries.get(threadId);
     if (!entry) return Promise.reject(new Error('Task is not followed'));
     return new Promise((resolve, reject) => {
+      const waiters = this.snapshotWaiters.get(threadId) ?? new Set();
+      const requested = waiters.size > 0;
       const waiter = { resolve, reject, timer: null };
       waiter.timer = setTimeout(() => {
-        this._removeWaiter(threadId, waiter);
-        reject(new DesktopIpcError('Desktop task snapshot timed out', { code: 'IPC_SNAPSHOT_TIMEOUT' }));
+        if (this.entries.get(threadId) === entry) entry.synced = false;
+        const error = new DesktopIpcError('Desktop task snapshot timed out', { code: 'IPC_SNAPSHOT_TIMEOUT' });
+        // The original request owns the shared deadline. New callers must not
+        // keep a lost request alive indefinitely. A shorter secondary wait
+        // (for action confirmation) expires only its own observation.
+        for (const expired of requested ? [waiter] : [...waiters]) {
+          this._removeWaiter(threadId, expired); expired.reject(error);
+        }
       }, timeoutMs);
-      const waiters = this.snapshotWaiters.get(threadId) ?? new Set();
       waiters.add(waiter); this.snapshotWaiters.set(threadId, waiters);
-      try { this._followingBroadcast(threadId, entry.owner, true); }
+      try { if (!requested) this._followingBroadcast(threadId, entry.owner, true); }
       catch (error) { this._removeWaiter(threadId, waiter); reject(error); }
     });
   }
@@ -627,7 +661,21 @@ export class DesktopIpcClient extends EventEmitter {
     }).finally(() => this.resyncing.delete(threadId));
   }
 
+  _streamFault(threadId) {
+    const entry = this.entries.get(threadId);
+    if (entry) entry.synced = false;
+    const error = new DesktopIpcError('The Mac task state format could not be read. Refresh this task after checking bridge diagnostics.', {
+      code: 'IPC_STATE_FORMAT', method: 'thread-stream-state-changed',
+    });
+    for (const waiter of [...this.snapshotWaiters.get(threadId) ?? []]) {
+      this._removeWaiter(threadId, waiter); waiter.reject(error);
+    }
+    this.emit('health', { id: 'history', state: 'error' });
+    this.emit('error', error);
+  }
+
   _handleMessage(message) {
+    if (!message || typeof message !== 'object') return;
     if (message.type === 'client-discovery-request') {
       this._send({ type: 'client-discovery-response', requestId: message.requestId, response: { canHandle: false } });
       return;
@@ -636,6 +684,9 @@ export class DesktopIpcClient extends EventEmitter {
       const pending = this.pending.get(message.requestId);
       if (!pending) return;
       this.pending.delete(message.requestId); clearTimeout(pending.timer);
+      if (message.method === pending.method && (!pending.targetClientId || message.handledByClientId === pending.targetClientId)) {
+        this.emit('health', { id: 'ipc', state: 'healthy' });
+      }
       if (message.resultType !== 'success') {
         const detail = String(message.error ?? 'Desktop IPC request failed');
         pending.reject(new DesktopIpcError(detail, { method: pending.method,
@@ -649,7 +700,7 @@ export class DesktopIpcClient extends EventEmitter {
       return;
     }
     if (message.type !== 'broadcast') return;
-    if (message.method === 'client-status-changed' && message.version === 0 && message.params?.status === 'disconnected' && message.sourceClientId === message.params.clientId) {
+    if (message.method === 'client-status-changed' && message.params?.status === 'disconnected' && message.sourceClientId === message.params.clientId) {
       for (const [threadId, entry] of this.entries) if (entry.owner === message.params.clientId) {
         this.entries.delete(threadId); this.emit('threadDisconnected', threadId);
         for (const waiter of [...this.snapshotWaiters.get(threadId) ?? []]) {
@@ -660,32 +711,44 @@ export class DesktopIpcClient extends EventEmitter {
       this._scheduleReconnect();
       return;
     }
-    if (message.method !== 'thread-stream-state-changed' || message.version !== 11) return;
+    if (message.method !== 'thread-stream-state-changed') return;
     if (!Array.isArray(message.targetClientIds) || !message.targetClientIds.includes(this.clientId)) return;
     const params = message.params;
     if (params?.hostId !== 'local' || typeof params.conversationId !== 'string') return;
     const entry = this.entries.get(params.conversationId);
     if (!entry || entry.owner !== message.sourceClientId) return;
     const change = params.change;
-    if (!change || !Number.isSafeInteger(change.revision) || change.revision < 0) return;
+    // Broadcast versions may advance with additive fields. Validate the used
+    // structure and exact source/target identity, not an app release number.
+    if (!change || !Number.isSafeInteger(change.revision) || change.revision < 0) {
+      this._streamFault(params.conversationId); return;
+    }
     if (change.type === 'snapshot') {
-      if (!change.conversationState || change.conversationState.id !== params.conversationId || change.revision < entry.revision) return;
+      if (change.revision < entry.revision) return;
+      if (!compatibleState(change.conversationState, params.conversationId)) {
+        this._streamFault(params.conversationId); return;
+      }
       entry.state = change.conversationState; entry.revision = change.revision; entry.synced = true;
       this.resyncing.delete(params.conversationId);
       for (const waiter of [...this.snapshotWaiters.get(params.conversationId) ?? []]) {
         this._removeWaiter(params.conversationId, waiter); waiter.resolve(entry);
       }
     } else if (change.type === 'patches') {
+      // A patch cannot restore the authority lost after a snapshot timeout or
+      // format fault. Only a fresh complete snapshot can do that.
+      if (!entry.synced) { this._resnapshot(params.conversationId); return; }
       if (change.revision <= entry.revision) return;
       if (this.resyncing.has(params.conversationId)) return;
       if (!entry.state || change.baseRevision !== entry.revision) { this._resnapshot(params.conversationId); return; }
       try {
         const next = applyPatches(entry.state, change.patches);
-        if (next?.id !== params.conversationId) throw new Error('Patch changed the task identity');
+        if (!compatibleState(next, params.conversationId)) throw new Error('Patch changed the task identity or readable structure');
         entry.state = next; entry.revision = change.revision;
-      } catch (error) { this.emit('error', error); this._resnapshot(params.conversationId); return; }
-    } else return;
+      } catch { this._streamFault(params.conversationId); this._resnapshot(params.conversationId); return; }
+    } else { this._streamFault(params.conversationId); return; }
     if ([...this.wanted].every(id => this.entries.get(id)?.synced)) this.reconnectAttempt = 0;
+    this.emit('health', { id: 'ipc', state: 'healthy' });
+    this.emit('health', { id: 'history', state: 'healthy' });
     this.emit('state', params.conversationId, entry.state, entry);
   }
 

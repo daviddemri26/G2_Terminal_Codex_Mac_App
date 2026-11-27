@@ -299,6 +299,23 @@ test('fresh current controls reach a client without a replay flag', async () => 
   } finally { setSessionWatchHandler(undefined); }
 });
 
+test('a saved-history stream clears controls and never receives subsequent live broadcasts until reopened', async () => {
+  const id = 'saved-history-only';
+  pushMessage(id, { type: 'user_question', toolUseId: 'stale' });
+  pushMessage(id, { type: 'text_delta', text: 'stale live fragment' });
+  setSessionWatchHandler(async () => ({ savedHistoryOnly: true }));
+  const stream = openReplay(id, { query: { needReplay: 'true' } });
+  try {
+    await stream.done;
+    emitSynthetic(id, { type: 'permission_request', toolUseId: 'live-control' });
+    const frames = stream.frames();
+    assert.equal(frames.some(event => event.toolUseId || event.type === 'text_delta'), false);
+    assert.ok(frames.some(event => event.bridgeActionReset));
+    assert.ok(frames.some(event => event.type === 'notification' && /saved history/i.test(event.message)));
+    assert.equal(frames.at(-1).state, 'idle');
+  } finally { stream.close(); setSessionWatchHandler(undefined); }
+});
+
 test('a stale cursor from another process cannot skip newly synchronized clear controls', async () => {
   const id = 'fresh-controls-stale-cursor';
   pushMessage(id, { type: 'text_delta', text: 'Old transcript' });
@@ -347,4 +364,60 @@ test('disconnecting during refresh prevents later replay and leaves no connected
     assert.deepEqual(connection.frames(), []);
     assert.equal(clientCount(), 0);
   } finally { release(); setSessionWatchHandler(undefined); }
+});
+
+test('a saved chat with dictation receives only its own native queue notifications', async () => {
+  const id = 'saved-with-dictation';
+  setSessionWatchHandler(async () => ({ savedHistoryOnly: true, nativeQueueAvailable: true }));
+  const connection = openReplay(id);
+  try {
+    await connection.done;
+    assert.deepEqual(connection.frames(), [], 'opening a saved chat must leave hold-to-talk and confirmation alone');
+    const initial = connection.frames().length;
+    emitSynthetic(id, { type: 'user_question', bridgeNativeQueueReceipt: true });
+    emitSynthetic(id, { type: 'notification', message: 'Unrelated' });
+    emitSynthetic('unrelated-chat', { type: 'notification', bridgeNativeQueueReceipt: true, message: 'Wrong chat' });
+    emitSynthetic(id, { type: 'notification', bridgeNativeQueueReceipt: true, message: 'Queued in Codex Mac App.' });
+    assert.deepEqual(connection.frames().slice(initial).map(event => event.message), ['Queued in Codex Mac App.']);
+  } finally { connection.close(); setSessionWatchHandler(undefined); }
+});
+
+test('a saved dictation connection receives no synthetic lifecycle on open, reconnect, background polls or failed resync', async () => {
+  const id = 'saved-hold-to-talk';
+  setSessionWatchHandler(async () => ({ savedHistoryOnly: true, nativeQueueAvailable: true, nativeQueueDelivery: 'received' }));
+  const opened = openReplay(id);
+  try {
+    await opened.done;
+    assert.deepEqual(opened.frames(), []);
+    for (const message of [{ type: 'question_answer', answers: {} }, { type: 'status', state: 'think_end' },
+      { type: 'status', state: 'text_end' }, { type: 'status', state: 'idle' },
+      { type: 'user_prompt', text: 'Unverified echo' }, { type: 'result', text: 'Unverified final answer' }]) emitSynthetic(id, message);
+    assert.deepEqual(opened.frames(), [], 'transcript data remains available through verified history');
+    for (const failure of [false, true]) {
+      if (failure) setSessionWatchHandler(async () => { throw new Error('temporary disconnection'); });
+      const reopened = openReplay(id, { headers: { 'last-event-id': '1' }, query: { needReplay: 'true' } });
+      try { await reopened.done; assert.deepEqual(reopened.frames(), []); } finally { reopened.close(); }
+    }
+  } finally { opened.close(); setSessionWatchHandler(undefined); }
+});
+
+test('only actual dictation outcomes settle the armed chat, without stale resets on another connection', async () => {
+  const { beginSavedDictation } = await import('../../.build/runtime/dist/routes/events.js');
+  const id = 'saved-dictation-outcome', other = 'unchanged-dictation-chat';
+  setSessionWatchHandler(async () => ({ savedHistoryOnly: true, nativeQueueAvailable: true }));
+  const a = openReplay(id), b = openReplay(other);
+  try {
+    await Promise.all([a.done, b.done]);
+    const baseline = a.frames().length;
+    beginSavedDictation(id)();
+    beginSavedDictation(id)( 'Voice instruction was declined.');
+    assert.deepEqual(a.frames().slice(baseline).map(event => event.state ?? event.type),
+      ['think_end','text_end','idle','error','think_end','text_end','idle']);
+    assert.equal(a.frames().find(event => event.type === 'error').message, 'Voice instruction was declined.');
+    assert.deepEqual(b.frames(), []);
+    assert.deepEqual(getMessages(id, 0), [], 'composer lifecycle must never be buffered or replayed');
+    const earlierSubmission = beginSavedDictation(id);
+    const resume = openReplay(id, { query: { needReplay: 'true' } });
+    try { await resume.done; earlierSubmission(); assert.deepEqual(resume.frames(), [], 'a later composer never receives the old request completion'); } finally { resume.close(); }
+  } finally { a.close(); b.close(); setSessionWatchHandler(undefined); }
 });

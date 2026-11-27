@@ -1,4 +1,5 @@
 """Fresh-install safety, profile preservation, and private pairing disclosure."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import common
 import setup
+import supervisor
 
 
 class SetupTests(unittest.TestCase):
@@ -166,6 +168,33 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(setup.network_address({'network': {'mode': 'interface', 'name': 'en0'}}, '/reviewed/node'), '192.168.2.1')
             self.assertIsNone(setup.network_address({'network': {'mode': 'interface', 'name': 'missing'}}, '/reviewed/node'))
 
+    def test_cached_tailscale_address_becomes_available_only_after_local_assignment(self):
+        address = '100.80.2.3'
+        config = {'network': {'mode': 'tailscale'}}
+        with patch.object(common, 'tailscale_executable', return_value=Path('/trusted/tailscale')), \
+             patch.object(subprocess, 'check_output', return_value=address), \
+             patch.object(common.socket, 'socket') as socket_factory:
+            probe = socket_factory.return_value.__enter__.return_value
+            for resolve in (supervisor.network_address, setup.network_address):
+                with self.subTest(caller=resolve.__module__):
+                    probe.reset_mock()
+                    probe.bind.side_effect = OSError(errno.EADDRNOTAVAIL, 'Address unavailable')
+                    self.assertIsNone(resolve(config))
+                    probe.bind.side_effect = None
+                    self.assertEqual(resolve(config), address)
+                    probe.bind.assert_called_with((address, 0))
+                    probe.listen.assert_not_called()
+
+    def test_tailscale_rejects_ipv4_outside_carrier_grade_nat_range(self):
+        config = {'network': {'mode': 'tailscale'}}
+        with patch.object(common, 'tailscale_executable', return_value=Path('/trusted/tailscale')), \
+             patch.object(subprocess, 'check_output', return_value='100.128.0.1'), \
+             patch.object(common.socket, 'socket') as socket_factory:
+            for resolve in (supervisor.network_address, setup.network_address):
+                with self.subTest(caller=resolve.__module__):
+                    self.assertIsNone(resolve(config))
+            socket_factory.assert_not_called()
+
     def test_inspect_never_includes_private_pairing_token(self):
         config = self.write_config('lan')
         with patch.object(common, 'desktop_build', return_value=common.EXPECTED_BUILD), \
@@ -175,6 +204,15 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn(config['token'], json.dumps(result))
         self.assertTrue(result['ready'])
         self.assertFalse(self.support.exists())
+
+    def test_future_desktop_build_does_not_block_setup_requirements(self):
+        self.write_config('lan')
+        with patch.object(common, 'desktop_build', return_value={'CFBundleShortVersionString': '99.0', 'CFBundleVersion': '99999'}), \
+             patch.object(common, 'command_output', return_value='Python 3.9.6'), \
+             patch.object(setup, 'network_address', return_value='192.168.1.2'):
+            result = setup.inspect(self.support, self.config)
+        self.assertTrue(result['ready'])
+        self.assertTrue(next(row for row in result['requirements'] if row['id'] == 'desktop')['ready'])
 
     def test_tailscale_discovery_accepts_official_bundle_without_global_launcher(self):
         app = self.root / 'Applications/Tailscale.app/Contents'

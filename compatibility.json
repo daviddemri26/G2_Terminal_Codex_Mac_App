@@ -1,6 +1,7 @@
 {
-  "bridgeVersion": "0.3.2",
-  "appVersion": "1.1.5",
+  "bridgeVersion": "0.4.9",
+  "appVersion": "1.2.9",
+  "appBuild": "17",
   "evenTerminalVersion": "0.10.4",
   "nodeVersion": "v26.9.0",
   "desktop": {
@@ -8,5 +9,25 @@
     "build": "9922"
   },
   "desktopProtocol": "private-local-ipc",
-  "status": "Validated for this combination only; desktop or runtime upgrades require review."
+  "desktopPolicy": "observe",
+  "desktopMethods": {
+    "initialize": 0,
+    "client-status-changed": 0,
+    "thread-owner-discovery": 1,
+    "thread-stream-following-changed": 1,
+    "thread-stream-state-changed": 11,
+    "thread-follower-start-turn": 2,
+    "thread-follower-load-complete-history": 1,
+    "thread-follower-interrupt-turn": 4,
+    "thread-follower-steer-turn": 1,
+    "thread-follower-submit-user-input": 1,
+    "thread-follower-command-approval-decision": 1,
+    "thread-follower-file-approval-decision": 1,
+    "thread-follower-permissions-request-approval-response": 1,
+    "thread-follower-submit-mcp-server-elicitation-response": 1
+  },
+  "bridgeVersions": ["0.1", "0.2", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.2.8", "0.2.9", "0.3.0", "0.3.1", "0.3.2", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.4.4", "0.4.5", "0.4.6", "0.4.7", "0.4.8", "0.4.9"],
+  "formattingBridgeVersions": ["0.2.8", "0.2.9", "0.3.0", "0.3.1", "0.3.2", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.4.4", "0.4.5", "0.4.6", "0.4.7", "0.4.8", "0.4.9"],
+  "desktopVersionLockedBridgeVersions": ["0.1", "0.2", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.2.8", "0.2.9", "0.3.0", "0.3.1", "0.3.2"],
+  "status": "Desktop builds are informational. Attempt existing functions across updates; report observed service health. Runtime integrity and delivery safeguards remain enforced."
 }

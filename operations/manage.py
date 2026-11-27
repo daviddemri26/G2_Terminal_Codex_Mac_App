@@ -12,15 +12,16 @@ import sys
 import tempfile
 import time
 import uuid
+from compatibility import BRIDGE_VERSIONS, INSTALL_VERSION, POLICY, POLICY_PATH
 
 from common import (APP_INFO, BridgeError, DEFAULT_CONFIG, DEFAULT_SOURCE, DEFAULT_SUPPORT,
-                    EXPECTED_BUILD, EXPECTED_NODE_VERSION, LABEL, api, atomic_json, command_environment, command_output, desktop_build,
+                    EXPECTED_BUILD, EXPECTED_NODE_VERSION, LABEL, api, atomic_json, command_environment, command_output, desktop_build, desktop_present,
                     digest, exclusive_lock, idle, load_config, make_plist, port_available,
                     pending_delivery, private_directory, read_json, status, validate_release)
 
-VERSIONS = ('G2 Desktop Bridge 0.1', 'G2 Desktop Bridge 0.2', 'G2 Desktop Bridge 0.2.1', 'G2 Desktop Bridge 0.2.2', 'G2 Desktop Bridge 0.2.3', 'G2 Desktop Bridge 0.2.4', 'G2 Desktop Bridge 0.2.5', 'G2 Desktop Bridge 0.2.6', 'G2 Desktop Bridge 0.2.7', 'G2 Desktop Bridge 0.2.8', 'G2 Desktop Bridge 0.2.9', 'G2 Desktop Bridge 0.3.0', 'G2 Desktop Bridge 0.3.1', 'G2 Desktop Bridge 0.3.2')
-INSTALL_VERSION = 'G2 Desktop Bridge 0.3.2'
-OPERATIONS = ('common.py', 'supervisor.py', 'manage.py', 'control.py', 'desktop_location.py')
+VERSIONS = BRIDGE_VERSIONS
+OPERATIONS = ('common.py', 'supervisor.py', 'manage.py', 'control.py', 'desktop_location.py',
+              'compatibility.py', 'compatibility.json', 'native_queue.py')
 
 
 def source_fingerprint(source):
@@ -46,12 +47,9 @@ def reviewed_node_version(source, node):
         try:
             metadata = read_json(metadata_path)
             compatibility = metadata['compatibility']
-            desktop = compatibility['desktop']
             if (metadata['nodeVersion'] != EXPECTED_NODE_VERSION or
-                    compatibility['nodeVersion'] != EXPECTED_NODE_VERSION or
-                    desktop != {'version': EXPECTED_BUILD['CFBundleShortVersionString'],
-                                'build': EXPECTED_BUILD['CFBundleVersion']}):
-                raise BridgeError('The generated package compatibility does not match the reviewed Node.js and Mac app versions.')
+                    compatibility['nodeVersion'] != EXPECTED_NODE_VERSION):
+                raise BridgeError('The generated package compatibility does not match the reviewed Node.js version.')
         except (OSError, ValueError, KeyError, TypeError):
             raise BridgeError('The generated package is missing valid compatibility metadata. Rebuild the reviewed runtime.') from None
     try:
@@ -71,6 +69,22 @@ def source_version(source):
     # or an unreviewed 0.2.10. Multiple version declarations fail closed.
     declarations = re.findall(r"\bversion\s*:\s*(['\"])(G2 Desktop Bridge [^'\"]+)\1", provider)
     version = declarations[0][1] if len(declarations) == 1 else None
+    if version not in tuple('G2 Desktop Bridge ' + value for value in POLICY['desktopVersionLockedBridgeVersions']):
+        version = None
+    imported = re.findall(r'\bversion\s*:\s*BRIDGE_VERSION\b', provider)
+    if imported:
+        version = None
+        # New packages import the generated central policy. Legacy frozen
+        # providers retain their literal version so rollback remains possible.
+        try:
+            metadata = read_json(source / 'bridge-build.json')['compatibility']
+            generated = read_json(source / 'dist/desktop-bridge/compatibility.json')
+            imports_policy = re.search(r"import\s*\{[^}]*\bBRIDGE_VERSION\b[^}]*\}\s*from\s*['\"]\./compatibility\.mjs['\"]", provider)
+            if (len(imported) == 1 and not declarations and imports_policy
+                    and metadata == generated == POLICY):
+                version = 'G2 Desktop Bridge ' + metadata['bridgeVersion']
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     if version not in VERSIONS or not all(marker in core for marker in (
         'createDesktopProvider', 'desktopBridgeEnabled', 'EVEN_CODEX_DESKTOP_BRIDGE', 'ensure-app-server')):
         raise BridgeError('This is not a reviewed desktop bridge package. The original npm engine will not be used.')
@@ -297,7 +311,7 @@ def wait_healthy(support, config, version, timeout=90):
 def install_operations(support):
     destination = private_directory(Path(support) / 'operations')
     for name in OPERATIONS:
-        source = Path(__file__).resolve().parent / name
+        source = POLICY_PATH if name == 'compatibility.json' else Path(__file__).resolve().parent / name
         if source.resolve() == (destination / name).resolve():
             continue
         temp = destination / ('.' + name + '.tmp')
@@ -428,7 +442,11 @@ def health(support):
     except Exception as error:
         result.update(runtimeVerified=False, action=str(error) if isinstance(error, BridgeError)
                       else 'A required runtime file is unavailable. Reinstall a verified bridge release.')
-    result['desktopCompatible'] = desktop_build() == EXPECTED_BUILD
+    build = desktop_build()
+    result['desktopCompatible'] = build is not None or desktop_present()
+    result['reviewedDesktop'] = build == EXPECTED_BUILD
+    result['desktopVersion'] = build.get('CFBundleShortVersionString') if build else None
+    result['desktopBuild'] = build.get('CFBundleVersion') if build else None
     try:
         operational = read_json(support / 'status.json')
         result['operational'] = operational
@@ -484,8 +502,8 @@ def main():
         if args.command == 'install':
             if not args.source:
                 raise BridgeError('Select the reviewed package with --source.')
-            if desktop_build() != EXPECTED_BUILD:
-                raise BridgeError('The desktop app build changed; validate compatibility before installation.')
+            if desktop_build() is None and not desktop_present():
+                raise BridgeError('The Codex Mac App identity is unavailable. Restore the application before installation.')
             if source_version(args.source) != INSTALL_VERSION:
                 raise BridgeError('Installation requires the reviewed ' + INSTALL_VERSION + ' package.')
             if args.adopt_pid and not old and not args.previous_source:

@@ -122,6 +122,153 @@ class ControlTests(unittest.TestCase):
         self.assertNotIn('glassesConnected', result)
         self.assertEqual(self.mutations(), [])
 
+    def test_unknown_protocol_functions_and_runtime_are_not_reported_as_passed(self):
+        result = control.status(self.support)
+        services = {row['id']: row for row in result['services']}
+        self.assertEqual(set(services), {'supervisor', 'http', 'desktop', 'network', 'runtime', 'catalog',
+                         'ipc', 'history', 'messages', 'steering', 'questions', 'approvals', 'interruption', 'queue', 'glasses'})
+        for identifier in (*control.BRIDGE_SERVICES, 'runtime', 'glasses'):
+            self.assertEqual(services[identifier]['state'], 'unknown')
+            self.assertIsNone(services[identifier]['checkedAt'])
+        self.assertEqual(services['network']['state'], 'info')
+        self.assertEqual(services['http']['state'], 'healthy')
+        diagnosed = {row['id']: row for row in control.diagnostics(self.support)['services']}
+        self.assertEqual(diagnosed['runtime']['state'], 'healthy')
+        self.assertIsNotNone(diagnosed['runtime']['checkedAt'])
+        self.assertEqual(diagnosed['messages']['state'], 'unknown')
+
+    def test_future_desktop_keeps_adaptive_release_ready_and_controls_available(self):
+        self.activate_formatting_release(manage.INSTALL_VERSION)
+        future = {'CFBundleShortVersionString': '99.1.2', 'CFBundleVersion': '99999'}
+        def future_api(config, path, **kwargs):
+            if path.startswith('/api/info'):
+                return {'version': manage.INSTALL_VERSION}
+            return self.api(config, path, **kwargs)
+        with patch.object(common, 'desktop_build', return_value=future), \
+             patch.object(common, 'api', side_effect=future_api):
+            result = control.status(self.support)
+            self.assertEqual(result['state'], 'ready')
+            self.assertTrue(result['desktopCompatible'])
+            self.assertFalse(result['reviewedDesktop'])
+            self.assertEqual(result['desktopVersion'], '99.1.2')
+            self.assertEqual(result['desktopBuild'], '99999')
+            self.assertTrue(result['canChangePreferences'])
+            self.assertTrue(result['canChangeFormatting'])
+            self.assertTrue(result['safeToChange'])
+            self.registered = self.listener = False
+            self.assertTrue(control.status(self.support)['canStart'])
+            control.mutate('start', self.support)
+        self.assertEqual(self.mutations(), ['bootstrap'])
+
+    def test_legacy_version_lock_is_reported_truthfully_without_new_control_gate(self):
+        with patch.object(common, 'desktop_build', return_value={'CFBundleShortVersionString': '99.0', 'CFBundleVersion': '99999'}):
+            result = control.status(self.support)
+            self.assertEqual(result['state'], 'desktop_update_required')
+            self.assertIn('legacy', result['message'])
+            self.assertTrue(result['safeToChange'])
+            self.registered = self.listener = False
+            self.assertTrue(control.status(self.support)['canStart'])
+
+    def test_installed_desktop_with_unreachable_socket_identifies_the_connection_failure(self):
+        with patch.object(control, 'desktop_available', return_value=False):
+            result = control.status(self.support)
+        self.assertEqual(result['state'], 'waiting_for_desktop')
+        self.assertTrue(result['desktopCompatible'])
+        desktop = next(row for row in result['services'] if row['id'] == 'desktop')
+        self.assertEqual(desktop['state'], 'error')
+        self.assertIn('installed', desktop['detail'])
+        self.assertIn('already open', result['action'])
+        self.assertEqual(self.mutations(), [])
+
+    def test_queue_mode_reports_the_working_transport_and_keeps_the_socket_error(self):
+        self.activate_formatting_release(manage.INSTALL_VERSION)
+        flags = {'nativeQueueSupported': True, 'nativeQueueEnabled': True,
+                 'dictationInput': {'requests': 1, 'lastAt': 1234567, 'hasText': True}}
+
+        def queue_api(config, path, **kwargs):
+            if path.startswith('/api/info'):
+                return {'version': manage.INSTALL_VERSION, 'bridgeHealth': flags}
+            return self.api(config, path, **kwargs)
+
+        with patch.object(control, 'desktop_available', return_value=False), \
+             patch.object(common, 'api', side_effect=queue_api):
+            result = control.status(self.support)
+            self.assertEqual(result['state'], 'native_queue_mode')
+            rows = {row['id']: row for row in result['services']}
+            self.assertEqual(rows['desktop']['state'], 'error')
+            self.assertEqual(rows['dictationInput']['state'], 'healthy')
+            self.assertTrue(result['safeToChange'])
+            with patch.object(control, 'network_address', return_value=None):
+                self.assertEqual(control.status(self.support)['state'], 'waiting_for_tailscale')
+            flags['nativeQueueEnabled'] = False
+            self.assertEqual(control.status(self.support)['state'], 'waiting_for_desktop')
+
+    def test_recognized_duplicate_apps_do_not_block_a_working_connection(self):
+        self.activate_formatting_release(manage.INSTALL_VERSION)
+        def current_api(config, path, **kwargs):
+            return {'version': manage.INSTALL_VERSION} if path.startswith('/api/info') else self.api(config, path, **kwargs)
+        with patch.object(common, 'desktop_build', return_value=None), \
+             patch.object(common, 'desktop_present', return_value=True), \
+             patch.object(common, 'api', side_effect=current_api):
+            result = control.status(self.support)
+            self.assertEqual(result['state'], 'ready')
+            self.assertTrue(result['desktopCompatible'])
+            self.assertIsNone(result['desktopVersion'])
+            desktop = next(row for row in result['services'] if row['id'] == 'desktop')
+            self.assertEqual(desktop['state'], 'healthy')
+            self.assertIn('ambiguous', desktop['detail'])
+            self.registered = self.listener = False
+            self.assertTrue(control.status(self.support)['canStart'])
+
+    def test_service_health_is_allowlisted_and_never_copies_remote_detail(self):
+        timestamp = control.checked_at()
+        def telemetry(config, path, **kwargs):
+            if path.startswith('/api/info'):
+                return {'version': 'G2 Desktop Bridge 0.2.7', 'bridgeHealth': {'schema': 1, 'services': [
+                    {'id': 'catalog', 'state': 'healthy', 'checkedAt': timestamp, 'detail': SECRET, 'label': SECRET},
+                    {'id': 'messages', 'state': 'error', 'checkedAt': timestamp, 'detail': SECRET},
+                    {'id': 'steering', 'state': 'unknown', 'checkedAt': None}]}}
+            return self.api(config, path, **kwargs)
+        with patch.object(common, 'api', side_effect=telemetry):
+            result = control.status(self.support)
+        services = {row['id']: row for row in result['services']}
+        self.assertEqual(services['catalog']['state'], 'healthy')
+        self.assertEqual(services['catalog']['checkedAt'], timestamp)
+        self.assertEqual(services['messages']['state'], 'error')
+        self.assertEqual(services['steering']['state'], 'unknown')
+        self.assertEqual(result['state'], 'ready')
+        self.assertTrue(result['safeToChange'])
+        self.assertNotIn(SECRET, json.dumps(result))
+        self.assertEqual(self.mutations(), [])
+
+    def test_malformed_or_unbounded_telemetry_is_unknown(self):
+        valid = {'id': 'ipc', 'state': 'healthy', 'checkedAt': control.checked_at()}
+        bad_payloads = [None, [], {'schema': True, 'services': [valid]}, {'schema': 1, 'services': [valid] * 10},
+            {'schema': 1, 'services': [valid, valid]}, {'schema': 1, 'services': [dict(valid, id=SECRET)]},
+            {'schema': 1, 'services': [dict(valid, state=SECRET)]}, {'schema': 1, 'services': [dict(valid, checkedAt=SECRET)]},
+            {'schema': 1, 'services': [dict(valid, checkedAt='2099-01-01T00:00:00Z')]},
+            {'schema': 1, 'services': [dict(valid, checkedAt='2026-99-99T00:00:00Z')]},
+            {'schema': 1, 'services': [dict(valid, checkedAt=None)]}, {'schema': 1, 'services': [None]}]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                self.assertEqual(control.bridge_observations({'bridgeHealth': payload}), {})
+
+    def test_future_desktop_does_not_bypass_integrity_or_delivery_guards(self):
+        with patch.object(common, 'desktop_build', return_value={'CFBundleShortVersionString': '99.0', 'CFBundleVersion': '99999'}):
+            self.pending()
+            for command in ('stop', 'restart', 'rollback'):
+                with self.subTest(command=command), self.assertRaises(common.BridgeError):
+                    control.mutate(command, self.support)
+            self.registered = self.listener = False
+            (self.support / 'releases' / self.active['name'] / 'package/bin/cli.js').write_text('changed')
+            with self.assertRaises(common.BridgeError):
+                control.mutate('start', self.support)
+            diagnostic = control.diagnostics(self.support)
+            self.assertFalse(diagnostic['canStart'])
+            diagnosed = {row['id']: row for row in diagnostic['services']}
+            self.assertEqual(diagnosed['runtime']['state'], 'error')
+        self.assertEqual(self.mutations(), [])
+
     def test_stopped_service_does_not_inherit_stale_ready_status(self):
         self.registered = self.listener = False
         common.atomic_json(self.support / 'status.json', {'status': 'ready', 'supervisorPid': 991234})
@@ -129,6 +276,21 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(result['running'])
         self.assertEqual(result['state'], 'stopped')
         self.assertTrue(result['safeToChange'])
+
+    def test_old_operations_can_start_before_the_central_loader_is_installed(self):
+        self.registered = self.listener = False
+        (self.support / 'operations/compatibility.py').unlink()
+        (self.support / 'operations/compatibility.json').unlink()
+        control.mutate('start', self.support)
+        self.assertEqual(self.mutations(), ['bootstrap'])
+
+    def test_adaptive_release_requires_its_installed_central_loader(self):
+        self.activate_formatting_release(manage.INSTALL_VERSION)
+        self.registered = self.listener = False
+        (self.support / 'operations/compatibility.json').unlink()
+        with self.assertRaises(FileNotFoundError):
+            control.mutate('start', self.support)
+        self.assertEqual(self.mutations(), [])
 
     def test_unmanaged_listener_is_never_presented_as_owned_running_service(self):
         self.registered = False
@@ -300,6 +462,53 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.mutations(), [])
         self.assertEqual(plistlib.loads(self.launch_path.read_bytes()), plist)
 
+    def test_legacy_background_registration_is_readable_without_rewriting_it(self):
+        plist = plistlib.loads(self.launch_path.read_bytes())
+        plist['ProcessType'] = 'Background'
+        self.launch_path.write_bytes(plistlib.dumps(plist))
+        before = common.digest(self.launch_path)
+        result = control.status(self.support)
+        self.assertEqual(result['state'], 'ready')
+        self.assertTrue(result['canChangePreferences'])
+        self.assertEqual(common.digest(self.launch_path), before)
+        self.assertEqual(self.mutations(), [])
+
+    def test_managed_restart_upgrades_only_legacy_scheduling_and_preserves_login_setting(self):
+        self.disabled = True
+        plist = plistlib.loads(self.launch_path.read_bytes())
+        plist['ProcessType'] = 'Background'
+        self.launch_path.write_bytes(plistlib.dumps(plist))
+        control.mutate('restart', self.support)
+        self.assertEqual(plistlib.loads(self.launch_path.read_bytes()), dict(plist, ProcessType='Interactive'))
+        self.assertEqual(self.mutations(), ['bootout', 'enable', 'bootstrap', 'disable'])
+        self.assertTrue(self.disabled)
+
+    def test_legacy_scheduling_migration_keeps_pending_delivery_guard(self):
+        plist = plistlib.loads(self.launch_path.read_bytes())
+        plist['ProcessType'] = 'Background'
+        self.launch_path.write_bytes(plistlib.dumps(plist))
+        self.pending()
+        before = common.digest(self.launch_path)
+        with self.assertRaises(common.BridgeError):
+            control.mutate('restart', self.support)
+        self.assertEqual(common.digest(self.launch_path), before)
+        self.assertEqual(self.mutations(), [])
+
+    def test_legacy_scheduling_exception_requires_all_other_fields_to_match(self):
+        known = dict(plistlib.loads(self.launch_path.read_bytes()), ProcessType='Background')
+        modified = [dict(known, ProcessType='Adaptive'), dict(known, RunAtLoad=False),
+                    dict(known, ProgramArguments=['/test/other-program']),
+                    dict(known, WorkingDirectory='/test/other-directory'),
+                    dict(known, EnvironmentVariables=dict(known['EnvironmentVariables'], PYTHONPATH='/test/injection'))]
+        for plist in modified:
+            with self.subTest(plist=plist):
+                self.launch_path.write_bytes(plistlib.dumps(plist))
+                before = common.digest(self.launch_path)
+                with self.assertRaises(common.BridgeError):
+                    control.mutate('restart', self.support)
+                self.assertEqual(common.digest(self.launch_path), before)
+        self.assertEqual(self.mutations(), [])
+
     def test_loaded_identity_must_match_even_if_plist_is_owned(self):
         def different_loaded(*args, **kwargs):
             if args[0] == 'print':
@@ -379,7 +588,13 @@ class ControlTests(unittest.TestCase):
                 control.read_preferences(io.BytesIO(data))
 
     def activate_formatting_release(self, version='G2 Desktop Bridge 0.3.2'):
-        (self.source / 'dist/desktop-bridge/provider.mjs').write_text("version: '" + version + "'")
+        if version == manage.INSTALL_VERSION:
+            (self.source / 'dist/desktop-bridge/provider.mjs').write_text("import { BRIDGE_VERSION } from './compatibility.mjs';\nversion: BRIDGE_VERSION")
+            common.atomic_json(self.source / 'dist/desktop-bridge/compatibility.json', manage.POLICY)
+            common.atomic_json(self.source / 'bridge-build.json', {'nodeVersion': common.EXPECTED_NODE_VERSION,
+                               'compatibility': manage.POLICY})
+        else:
+            (self.source / 'dist/desktop-bridge/provider.mjs').write_text("version: '" + version + "'")
         self.record['activeRelease'] = manage.prepare_release(self.source, self.support, '/test/node')
         common.atomic_json(self.support / 'control.json', self.record)
 

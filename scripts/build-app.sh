@@ -23,9 +23,18 @@ if [[ -f "$ROOT/macos/Resources/AppIcon.icns" ]]; then
 fi
 /usr/bin/python3 - "$ROOT" "$APP" <<'PY'
 from pathlib import Path
+import json
+import plistlib
 import shutil
 import sys
 root, app = map(Path, sys.argv[1:])
+policy = json.loads((root / 'compatibility.json').read_text())
+plist_path = app / 'Contents/Info.plist'
+info = plistlib.loads(plist_path.read_bytes())
+info['CFBundleShortVersionString'] = policy['appVersion']
+info['CFBundleVersion'] = policy['appBuild']
+plist_path.write_bytes(plistlib.dumps(info))
+shutil.copy2(root / 'compatibility.json', app / 'Contents/Resources/compatibility.json')
 destination = app / 'Contents/Resources/operations'
 for stale in destination.iterdir():
     if stale.is_dir():
@@ -35,6 +44,7 @@ for stale in destination.iterdir():
 for source in sorted((root / 'operations').glob('*.py')):
     if not source.name.startswith('test_'):
         shutil.copy2(source, destination / source.name)
+shutil.copy2(root / 'compatibility.json', destination / 'compatibility.json')
 PY
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
 /usr/bin/codesign --force --sign - "$APP"

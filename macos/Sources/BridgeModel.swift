@@ -14,11 +14,22 @@ final class BridgeModel: ObservableObject {
     @Published private(set) var lastRefresh: Date?
     @Published var pairingImage: NSImage?
     private var pollTask: Task<Void, Never>?
+    private var diagnosticServiceCache = DiagnosticServiceCache()
     let preview: Bool
 
     init(preview: Bool = false) {
         self.preview = preview
         if preview { snapshot = .preview; lastRefresh = Date() }
+    }
+
+    var serviceChecks: [ServiceCheck]? {
+        guard let snapshot else { return nil }
+        return diagnosticServiceCache.services(for: snapshot)
+    }
+
+    private func updateSnapshot(_ value: BridgeSnapshot) {
+        if snapshot?.bridgeVersion != value.bridgeVersion { diagnosticServiceCache.clear() }
+        snapshot = value
     }
 
     var canMutate: Bool {
@@ -49,7 +60,7 @@ final class BridgeModel: ObservableObject {
             do {
                 let input = try JSONEncoder().encode(formatting)
                 let result = try await execute("set-formatting", apply: true, input: input, timeout: 15)
-                snapshot = try result.snapshot()
+                updateSnapshot(try result.snapshot())
                 statusError = nil
                 lastRefresh = Date()
                 notice = "Text settings saved. They apply to the next response or a reopened conversation."
@@ -106,7 +117,7 @@ final class BridgeModel: ObservableObject {
         defer { isRefreshing = false }
         do {
             let result = try await execute("status", timeout: 15)
-            snapshot = try result.snapshot()
+            updateSnapshot(try result.snapshot())
             statusError = nil
             lastRefresh = Date()
         } catch { statusError = error.localizedDescription }
@@ -118,6 +129,7 @@ final class BridgeModel: ObservableObject {
         let permitted = action == "set-preferences" ? canChangePreferences : action == "start" ? canStart : canMutate
         guard readOnly || permitted else { return }
         if action == "rollback" && snapshot?.canRollback != true { return }
+        if !readOnly && action != "set-preferences" { diagnosticServiceCache.clear() }
         busyAction = action
         notice = nil
         diagnostics = nil
@@ -125,12 +137,14 @@ final class BridgeModel: ObservableObject {
             do {
                 let input = try preferences.map { try JSONSerialization.data(withJSONObject: $0) }
                 let result = try await execute(action, apply: !readOnly, input: input, timeout: readOnly ? 120 : 300)
-                snapshot = try result.snapshot()
+                let updated = try result.snapshot()
+                updateSnapshot(updated)
                 statusError = nil
                 lastRefresh = Date()
                 if readOnly {
+                    diagnosticServiceCache.record(updated)
                     diagnostics = result.diagnosticDetails
-                    notice = "Installation check finished. Review the current status and details below."
+                    notice = "Service checks finished. Review each result and any functions that still need checking."
                 } else {
                     notice = action == "set-preferences" ? "Your launch preference was saved." : "Request completed. The latest status is shown here."
                 }

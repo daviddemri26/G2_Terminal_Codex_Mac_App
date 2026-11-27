@@ -4,7 +4,7 @@
  import { Router } from "express";
  import { getDefaultProvider, isProvider, parseProvider, SUPPORTED_PROVIDERS } from "../session.js";
 -import { broadcast, pushMessage, getMessages } from "./events.js";
-+import { broadcast, pushMessage, getMessages, sessionHasClients, setSessionWatchHandler } from "./events.js";
++import { broadcast, pushMessage, getMessages, sessionHasClients, setSessionWatchHandler, beginSavedDictation } from "./events.js";
 +import { createDesktopProvider } from "../desktop-bridge/provider.mjs";
  import { createClaudeProvider } from "../claude/provider.js";
  import { createClaudeSyncProvider } from "../claude-sync/provider.js";
@@ -20,26 +20,50 @@
  // const cursorProvider = createCursorProvider(emit);
  // const opencodeProvider = createOpencodeProvider(emit);
  const providerRegistry = {
-@@ -130,7 +133,7 @@
+@@ -82,7 +85,7 @@
+     const resolvedProvider = providerName ? parseProvider(providerName) : getDefaultProvider();
+     const cwd = req.query.cwd;
+     const provider = getProvider(resolvedProvider);
+-    const limit = Number(req.query.limit) || 10;
++    const limit = Number(req.query.limit) || (provider.isDesktopBridge ? Infinity : 10);
+     try {
+         const sessions = await provider.listSessions(limit, cwd);
+         await Promise.all(sessions.slice(0, STATUS_CHECK_COUNT).map(async (s, i) => {
+@@ -130,8 +133,13 @@
  // POST /api/prompt — send a prompt to a session (create if needed)
  router.post("/prompt", async (req, res) => {
      const { text, sessionId, provider, cwd } = req.body ?? {};
 -    console.log(`[prompt] sessionId=${sessionId ?? "(none)"} (provider=${provider}) text=${(text || "").slice(0, 80)}`);
+-    if (!text || typeof text !== "string") {
 +    console.log(`[prompt] sessionId=${sessionId ?? "(none)"} (provider=${provider}) characters=${typeof text === "string" ? text.length : 0}`);
-     if (!text || typeof text !== "string") {
++    const desktopDictation = desktopBridgeEnabled && (provider || getDefaultProvider()) === "codex";
++    const finishDictation = desktopDictation ? beginSavedDictation(sessionId) : null;
++    const hasText = typeof text === "string" && text.trim().length > 0;
++    if (desktopDictation) codexProvider.recordDictationRequest(hasText);
++    if (!text || typeof text !== "string" || (desktopDictation && !hasText)) {
++        finishDictation?.("No dictated text reached the Mac.");
          console.warn("[prompt] rejected: missing text field");
          res.status(400).json({ error: "Missing 'text' field" });
-@@ -141,7 +144,8 @@
+         return;
+@@ -141,66 +149,66 @@
          const targetProvider = getProvider(p);
          const effectiveCwd = sessionId ? undefined : cwd ?? process.env.PROJECT_DIR;
          const result = await targetProvider.prompt(sessionId, text, effectiveCwd);
 -        res.status(202).json({ ok: true, sessionId: result.sessionId, provider: result.provider });
+-    }
+-    catch (err) {
++        if (result.queued === true) finishDictation?.();
 +        res.status(202).json({ ok: true, sessionId: result.sessionId, provider: result.provider,
-+            ...(result.draft === true ? { draft: true, sent: false } : {}) });
-     }
-     catch (err) {
++            ...(result.draft === true ? { draft: true, sent: false } : {}),
++            ...(result.queued === true ? { queued: true, sent: result.sent === true } : {}) });
++    }
++    catch (err) {
++        finishDictation?.(err.outcomeUnknown
++            ? "Delivery is unconfirmed. Check this conversation in Codex Mac App."
++            : err.statusCode === 409 ? "This instruction was declined. Check this conversation for a pending or repeated message."
++            : "The Mac could not accept this instruction. Reopen the conversation to check its status.");
          console.error("[prompt] failed:", err.message);
-@@ -149,58 +153,51 @@
+         const statusCode = typeof err.statusCode === "number" ? err.statusCode : 500;
          res.status(statusCode).json({ error: err.message });
      }
  });
@@ -142,7 +166,7 @@
  });
  // GET /api/status
  router.get("/status", (req, res) => {
-@@ -216,13 +213,13 @@
+@@ -216,13 +224,13 @@
          return;
      }
      res.json({
@@ -158,21 +182,28 @@
      const after = parseInt(req.query.after) || 0;
      const sessionId = req.query.sessionId;
      const providerName = req.query.provider;
-@@ -230,7 +227,12 @@
+@@ -230,7 +238,19 @@
          res.status(400).json({ error: "Missing 'sessionId'" });
          return;
      }
 -    const status = getProvider(providerName).getStatus(sessionId);
 +    const targetProvider = getProvider(providerName);
 +    if (desktopBridgeEnabled && (providerName || getDefaultProvider()) === "codex") {
-+        try { await targetProvider.sync(sessionId); }
++        try {
++            const view = await targetProvider.sync(sessionId);
++            if (view?.savedHistoryOnly === true) {
++                res.json({ messages: [], state: "idle", savedHistoryOnly: true, sessionId, provider: "codex",
++                    ...(view.nativeQueueAvailable ? { nativeQueueAvailable: true, nativeQueueDelivery: view.nativeQueueDelivery } : {}) });
++                return;
++            }
++        }
 +        catch (error) { actionError(res, error); return; }
 +    }
 +    const status = targetProvider.getStatus(sessionId);
      const messages = getMessages(sessionId, after);
      res.json({
          messages,
-@@ -245,6 +247,7 @@
+@@ -245,6 +265,7 @@
      const provider = req.query.provider || getDefaultProvider();
      try {
          if (provider === "codex") {
@@ -180,7 +211,7 @@
              const thread = await codexClient.threadRead(id, true);
              res.json(thread);
          }
-@@ -298,6 +301,7 @@
+@@ -298,6 +319,7 @@
  });
  // Initialize the bridge connection before the remote CLI can create its thread.
  router.post("/codex/ensure-app-server", async (_req, res) => {
@@ -190,7 +221,7 @@
          res.json({ started: true, port: CODEX_APP_SERVER_PORT });
 --- a/dist/routes/events.js
 +++ b/dist/routes/events.js
-@@ -2,9 +2,12 @@
+@@ -2,9 +2,13 @@
  import { writeDebugLog } from "../logger.js";
  import { redactTokenQueryParam } from "../http-log.js";
  const router = Router();
@@ -200,10 +231,11 @@
  const MAX_MESSAGES_PER_SESSION = 500;
  const sessions = new Map();
 +const synchronizingClients = new WeakSet();
++const savedDictationClients = new WeakSet();
  function getSession(sessionId) {
      let s = sessions.get(sessionId);
      if (!s) {
-@@ -16,18 +19,40 @@
+@@ -16,18 +20,40 @@
  export function pushMessage(sessionId, msg) {
      const s = getSession(sessionId);
      const id = s.nextId++;
@@ -252,15 +284,43 @@
      return id;
  }
  export function getMessages(sessionId, after) {
-@@ -46,6 +71,7 @@
+@@ -46,6 +72,8 @@
          return;
      let deadCount = 0;
      for (const res of s.clients) {
-+        if (synchronizingClients.has(res)) continue;
++        if (synchronizingClients.has(res) && !(savedDictationClients.has(res) &&
++            msg.type === "notification" && msg.bridgeNativeQueueReceipt === true)) continue;
          try {
              res.write(`id: ${id}\ndata: ${data}\n\n`);
          }
-@@ -68,7 +94,7 @@
+@@ -57,6 +85,26 @@
+     if (deadCount > 0) {
+         console.warn(`[sse] Removed ${deadCount} dead client(s) for session=${sessionId} (remaining: ${s.clients.size})`);
+     }
++}
++// Only completion of a real /prompt request can settle a saved chat's composer.
++// Keep these private to current clients and out of the replay buffer.
++export function beginSavedDictation(sessionId) {
++    const clients = sessions.get(sessionId)?.clients;
++    const recipients = [...(clients ?? [])].filter(res => savedDictationClients.has(res));
++    return message => {
++        const events = [
++            ...(message ? [{ type: "error", message }] : []),
++            ...["think_end", "text_end", "idle"].map(state => ({ type: "status", state })),
++        ];
++        for (const res of recipients) {
++            // A reconnect may already be composing another message while this
++            // request completes. Only settle connections that saw it begin.
++            if (!clients.has(res)) continue;
++            try {
++                for (const event of events) res.write(`data: ${JSON.stringify({ ...event, sessionId, provider: "codex" })}\n\n`);
++            } catch { clients.delete(res); }
++        }
++    };
+ }
+ export function clientCount() {
+     let total = 0;
+@@ -68,7 +116,7 @@
      const s = sessions.get(sessionId);
      return !!s && s.clients.size > 0;
  }
@@ -269,7 +329,7 @@
      const sessionId = req.query.sessionId;
      if (!sessionId) {
          res.status(400).json({ error: "Missing 'sessionId' query parameter" });
-@@ -81,29 +107,64 @@
+@@ -81,29 +129,79 @@
      res.flushHeaders();
      res.write(":ok\n\n");
      const s = getSession(sessionId);
@@ -284,32 +344,33 @@
 +    // Count the connection for lifecycle guards, but buffer its live frames
 +    // until fresh state has retired stale controls and replay is ready.
      s.clients.add(res);
--    console.log(`[sse] Client connected request=${redactTokenQueryParam(req.originalUrl)} session=${sessionId} `
--        + `(session clients: ${s.clients.size}, total: ${clientCount()})`);
--    // Heartbeat every 15s
 +    synchronizingClients.add(res);
-     const heartbeat = setInterval(() => {
--        try {
--            res.write(":heartbeat\n\n");
--        }
++    const heartbeat = setInterval(() => {
 +        try { res.write(":heartbeat\n\n"); }
-         catch {
++        catch {
 +            disconnected = true;
-             clearInterval(heartbeat);
-             s.clients.delete(res);
++            clearInterval(heartbeat);
++            s.clients.delete(res);
 +            synchronizingClients.delete(res);
-         }
-     }, 15000);
-     req.on("close", () => {
++        }
++    }, 15000);
++    req.on("close", () => {
 +        disconnected = true;
-         clearInterval(heartbeat);
-         s.clients.delete(res);
++        clearInterval(heartbeat);
++        s.clients.delete(res);
 +        synchronizingClients.delete(res);
-         console.log(`[sse] Client disconnected (total: ${clientCount()})`);
-     });
++        console.log(`[sse] Client disconnected (total: ${clientCount()})`);
++    });
 +    let synchronizationFailed = false;
++    let savedHistoryOnly = false;
++    let nativeQueueAvailable = false;
 +    if (sessionWatchHandler) {
-+        try { await sessionWatchHandler(sessionId, req.query.provider); }
++        try {
++            const view = await sessionWatchHandler(sessionId, req.query.provider);
++            savedHistoryOnly = view?.savedHistoryOnly === true;
++            nativeQueueAvailable = savedHistoryOnly && view.nativeQueueAvailable === true;
++            s.lastViewWasDictation = nativeQueueAvailable;
++        }
 +        catch {
 +            synchronizationFailed = true;
 +            console.warn("[desktop-bridge] Unable to refresh selected session before replay.");
@@ -329,21 +390,44 @@
 +            !["user_question", "permission_request"].includes(entry.msg.type) &&
 +            !(entry.msg.type === "status" && ["busy", "awaiting", "think_start", "text_start"].includes(entry.msg.state)));
 +    }
++    // A reconnect may finish while the user is speaking. A read has no
++    // authority to dismiss the composer or replay a previous delivery.
++    const keepComposer = nativeQueueAvailable || (synchronizationFailed && s.lastViewWasDictation);
++    if (savedHistoryOnly || keepComposer) replay = [];
 +    for (const entry of replay) res.write(`id: ${entry.id}\ndata: ${JSON.stringify(entry.msg)}\n\n`);
-+    if (synchronizationFailed) {
++    if (!keepComposer && (synchronizationFailed || savedHistoryOnly)) {
 +        // Settle this client's view without altering the real turn or buffer.
 +        const unavailable = [
 +            { type: "question_answer", answers: {}, bridgeActionReset: true },
-+            { type: "notification", message: "Unable to refresh this task from the Mac. Reopen it after the connection recovers." },
++            { type: "notification", message: savedHistoryOnly
++                ? "Saved history only. Reopen this conversation when the Mac connection returns."
++                : "Unable to refresh this task from the Mac. Reopen it after the connection recovers." },
 +            { type: "status", state: "think_end" },
 +            { type: "status", state: "text_end" },
 +            { type: "status", state: "idle" },
 +        ];
 +        for (const msg of unavailable) res.write(`data: ${JSON.stringify({ ...msg, sessionId })}\n\n`);
 +    }
-+    synchronizingClients.delete(res);
-+    console.log(`[sse] Client connected request=${redactTokenQueryParam(req.originalUrl)} session=${sessionId} `
-+        + `(session clients: ${s.clients.size}, total: ${clientCount()})`);
++    // A saved transcript has no live controls. Reopening starts a fresh subscription.
++    if (nativeQueueAvailable) savedDictationClients.add(res);
++    if (!savedHistoryOnly && !keepComposer) synchronizingClients.delete(res);
+     console.log(`[sse] Client connected request=${redactTokenQueryParam(req.originalUrl)} session=${sessionId} `
+         + `(session clients: ${s.clients.size}, total: ${clientCount()})`);
+-    // Heartbeat every 15s
+-    const heartbeat = setInterval(() => {
+-        try {
+-            res.write(":heartbeat\n\n");
+-        }
+-        catch {
+-            clearInterval(heartbeat);
+-            s.clients.delete(res);
+-        }
+-    }, 15000);
+-    req.on("close", () => {
+-        clearInterval(heartbeat);
+-        s.clients.delete(res);
+-        console.log(`[sse] Client disconnected (total: ${clientCount()})`);
+-    });
  });
  export default router;
 --- a/dist/codex/session.js

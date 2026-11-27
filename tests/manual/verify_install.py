@@ -15,8 +15,6 @@ sys.path.insert(0, str(BASE / 'operations'))
 from common import DEFAULT_SUPPORT, api, digest, idle, load_config, pending_delivery, read_json
 from manage import health
 
-EXPECTED_BRIDGE_VERSION = 'G2 Desktop Bridge 0.3.2'
-
 parser = argparse.ArgumentParser()
 parser.add_argument('--restart-idle-child', action='store_true')
 args = parser.parse_args()
@@ -28,7 +26,8 @@ target = os.environ['G2_BRIDGE_TEST_TASK_ID']
 result = {'healthBefore': health(support)}
 assert all(result['healthBefore'].get(key) is True for key in
            ['installed', 'launchAgentLoaded', 'runtimeVerified', 'desktopCompatible', 'httpAvailable'])
-assert api(config, '/api/info?provider=codex')['version'] == EXPECTED_BRIDGE_VERSION
+expected_version = result['healthBefore']['bridgeVersion']
+assert api(config, '/api/info?provider=codex')['version'] == expected_version
 history = api(config, '/api/sessions/' + target + '/history?provider=codex&limit=20', timeout=20)
 assert any(re.sub(r'^(?:\[\d+m\d{2}\](?:-{10})?|-{10,12}|-{6} [0-9:]+ -{6})\n\n', '', message.get('text', '')) == 'G2 V2 QUESTION OK' for message in history['history'])
 result['existingDesktopFinalReceived'] = True
@@ -49,7 +48,7 @@ if args.restart_idle_child:
         current = read_json(support / 'status.json')
         if current.get('bridgePid') not in (None, pid):
             try:
-                if api(config, '/api/info?provider=codex')['version'] == EXPECTED_BRIDGE_VERSION:
+                if api(config, '/api/info?provider=codex')['version'] == expected_version:
                     result['supervisorRestart'] = {'passed': True, 'seconds': round(time.monotonic() - started, 2)}
                     break
             except Exception:

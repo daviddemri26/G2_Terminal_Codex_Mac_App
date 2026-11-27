@@ -34,6 +34,20 @@ Exports:
 
 ## Observed vendor wire protocol
 
+In a saved Codex Mac App chat with dictation enabled, the phone owns the microphone,
+transcription and confirmation screen. Opening or reconnecting its event stream
+sends no recording or composer commands. A real prompt request settles only
+the already-connected glasses view that was present when the request arrived.
+Delivery notifications can distinguish admission to the native queue from a
+confirmed user item. Reopen the chat to read its verified transcript and final
+answer after a queued message.
+
+The Even Terminal bridge receives the submitted text over HTTP. A dictation
+window that shows no transcribed words can be checked independently using
+Translate or Conversate with the glasses microphone, then the phone microphone.
+[Even Terminal gestures](https://www.evenrealities.com/terminal)
+and [Even G2 microphone checks](https://support.evenrealities.com/hc/en-us/articles/17206473148815-Voice-Features-Do-Not-Work-with-the-G2-Microphone).
+
 Sources inspected: the installed npm `@evenrealities/even-terminal` **0.10.4** backend (`dist/routes/core.js`, `dist/routes/events.js`, `dist/codex/session.js`, `dist/claude/mappers.js`), plus two independent compatible implementations. The native Flutter client itself was **not** present in the package or found in a verified public repository. These findings establish what the backend sends and compatible implementations expect; they do not establish every native rendering behavior.
 
 | Direction | Shape |

@@ -16,17 +16,15 @@ You need an Apple Silicon Mac running macOS 14 or later, an existing Codex accou
 Even G2 glasses paired with the Even Realities phone app, and the R1 ring used by
 the vendor's Terminal setup.
 
-Open the Mac App and check its About window: the reviewed combination is
-**26.915.31945, build 9922**. The installer recognizes the supported application
-identity in `Codex.app` or `ChatGPT.app`, in Applications or your user
-Applications folder. It checks the actual version and build. Consult [compatibility.json](../compatibility.json) before
-installing if your app is newer or older.
-
-If the version is different, stop here and check for a reviewed Even Terminal for Codex Mac App update.
-Do not bypass the compatibility check or obtain old Mac App builds from unknown
-download sites. The [official Mac App guide](https://learn.chatgpt.com/docs/app)
-explains OpenAI's app; its newest download is not automatically supported by this
-bridge.
+Open the Codex Mac App. The installer recognizes its application identity in
+`Codex.app` or `ChatGPT.app`, in Applications or your user Applications folder.
+Its version is recorded for diagnostics, without requiring an exact build.
+After an update, the bridge attempts its existing functions and reports their
+observed status under **Overview → Service checks**. Read-only checks do not send
+messages or approvals, so unused functions remain **Not checked**.
+The [compatibility policy](../compatibility.json) records the reviewed baseline;
+future changes to the private protocol may need a bridge update. The
+[official Mac App guide](https://learn.chatgpt.com/docs/app) explains OpenAI's app.
 
 **Glasses versions:** the project was developed for Even G2 and tested through the
 author's phone/glasses setup. An exact minimum firmware or Even phone-app version
@@ -191,7 +189,7 @@ is no second copy of your task engine to manage.
 | --- | --- |
 | Waiting for the Mac App | Open the reviewed Mac App and wait for it to finish starting |
 | Waiting for the network | Check the configured network on both Mac and phone |
-| A different Mac App version | Check this project's compatibility record and reviewed releases |
+| A different Mac App version | Continue using the bridge; inspect Service checks if a function encounters an error |
 | Ready, but the phone cannot connect | Check both network connections, their access rules, and pairing |
 | An action unavailable on the glasses | Complete that action in the Mac App; not every native control is supported |
 | Delivery needs confirmation | Inspect the Codex Mac App conversation before retrying; do not resend blindly |
