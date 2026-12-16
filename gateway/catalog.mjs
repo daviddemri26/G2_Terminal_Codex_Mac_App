@@ -18,7 +18,9 @@ function normalize(row) {
     .slice(0, 120).join('') || 'Codex session';
   return {
     nativeId: row.id, title, time,
-    cwd: typeof row.cwd === 'string' ? row.cwd : '',
+    // A virtual folder for adapters that keep native paths private. It is
+    // display metadata only and can never select the destination of a prompt.
+    cwd: typeof row.cwd === 'string' && row.cwd.length ? row.cwd : 'G2',
     readOnly: row.readOnly === true,
     status: ['busy', 'awaiting', 'idle'].includes(row.status) ? row.status : 'idle',
   };
@@ -202,7 +204,8 @@ export class Catalog {
         const symbol = row.source.host === 'server' ? '●' : '■';
         return {
           id: row.id, provider: 'codex', timestamp: new Date(row.time).toISOString(),
-          title: (online ? '' : '/') + symbol + ' ' + row.title,
+          // Even can prepend a slash independently of connectivity.
+          title: symbol + (online ? ' ' : '! ') + row.title,
           cwd: online ? row.cwd : '', status: online ? row.status : 'idle',
           readOnly: !online || row.readOnly, offline: !online,
         };

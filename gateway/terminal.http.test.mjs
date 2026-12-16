@@ -151,7 +151,7 @@ test('merged catalog orders both origins by timestamp, deduplicates within accou
   assert.deepEqual(await sessions('?cwd=missing'), []);
   mac.setOnline(false);
   const offline = (await sessions()).at(-1);
-  assert.equal(offline.title, '/■ Mac');
+  assert.equal(offline.title, '■! Mac');
   assert.equal(offline.readOnly, true);
   assert.equal(offline.id, rows.at(-1).id);
   assert.equal(offline.cwd, '');
@@ -162,6 +162,27 @@ test('merged catalog orders both origins by timestamp, deduplicates within accou
   assert.deepEqual(server.calls, []);
   mac.setOnline(true);
   assert.deepEqual(await sessions(), rows);
+});
+
+test('a client separator cannot be confused with an offline marker or a read-only title', async t => {
+  const {sessions, server, mac} = await fixture(t);
+  for (const adapter of [server, mac]) {
+    adapter.rows = adapter.rows.map(item => ({ ...item, cwd: undefined, readOnly: true }));
+    adapter.emit('catalog');
+  }
+  const online = await sessions();
+  assert.deepEqual(online.map(item => item.title), ['● Recent', '■ Mac', '● Linux']);
+  assert.ok(online.every(item => item.readOnly && !item.offline && item.cwd === 'G2'));
+  assert.deepEqual(await sessions('?cwd=G2'), online);
+  server.setOnline(false);
+  mac.setOnline(false);
+  const offline = await sessions();
+  assert.deepEqual(offline.map(item => item.title), ['●! Recent', '■! Mac', '●! Linux']);
+  assert.ok(offline.every(item => item.offline && item.readOnly && !item.cwd));
+  assert.deepEqual(offline.map(item => item.id), online.map(item => item.id));
+  server.setOnline(true);
+  mac.setOnline(true);
+  assert.deepEqual(await sessions(), online);
 });
 
 test('private stable routing survives restart and rejects IDs after account switch or catalog removal', async t => {
@@ -181,7 +202,7 @@ test('private stable routing survives restart and rejects IDs after account swit
   await restart();
   const offline = (await sessions())[1];
   assert.equal(offline.id, id);
-  assert.equal(offline.title, '/■ Mac');
+  assert.equal(offline.title, '■! Mac');
   mac.account = 'another-account';
   mac.setOnline(true);
   const current = (await sessions())[1];
@@ -200,7 +221,7 @@ test('cold server visibility is independent of a stalled Mac and stale snapshots
   mac.list = () => slow.promise;
   mac.setOnline(true);
   const rows = await sessions();
-  assert.deepEqual(rows.map(r => r.title), ['● Recent', '/■ Mac', '● Linux']);
+  assert.deepEqual(rows.map(r => r.title), ['● Recent', '■! Mac', '● Linux']);
   mac.account = 'replacement';
   mac.list = async () => [row('same', 'Replacement', 5)];
   mac.emit('catalog');

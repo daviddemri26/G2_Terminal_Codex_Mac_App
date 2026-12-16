@@ -8,7 +8,7 @@ Keep the phone connected to the private network. The separate Even AI chatbot
 does not route Terminal messages.
 
 - **●** identifies the server and **■** identifies the Mac. The list follows
-  activity across both hosts. A slash marks cached titles while a host is offline.
+  activity across both hosts. An exclamation mark after the symbol indicates an offline host.
 - Existing server conversations may be read-only. A server adapter decides
   which threads can receive input. A new thread stays on the server.
 - Mac conversations require verified local ownership. Mac actions are off

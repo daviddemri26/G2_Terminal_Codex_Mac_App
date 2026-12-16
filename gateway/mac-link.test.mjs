@@ -251,7 +251,7 @@ test('Even HTTP → relay → Mac bridge isolates matching IDs and recovers a br
   const [stillLinux, sleeping] = await rows();
   assert.equal(stillLinux.offline, false);
   assert.equal(sleeping.id, mac.id);
-  assert.match(sleeping.title, /^\/■/);
+  assert.match(sleeping.title, /^■!/);
   assert.ok((await api('prompt', { ...prompt, text: 'Declined' })).status >= 400);
   await until(() => f.mac.online && f.streams.length === 2, 8500);
   assert.equal((await rows())[1].id, mac.id);

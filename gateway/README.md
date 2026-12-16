@@ -11,10 +11,13 @@ The gateway never starts a second desktop engine or connects to a shell.
 | --- | --- | --- |
 | ● Release checklist | Server | Online |
 | ■ Travel notes | Codex Mac App | Online |
-| /■ Travel notes | Codex Mac App | Offline |
-| /● Release checklist | Server | Offline |
+| ■! Travel notes | Codex Mac App | Offline |
+| ●! Release checklist | Server | Offline |
 
-A slash means the owner is unreachable or the catalog could not be validated.
+An exclamation mark immediately after the symbol means the host is unavailable
+or its catalog could not be validated. Some clients add a slash before a title
+even when both hosts are online. Only the gateway sets the offline flag.
+A source that withholds its working directory uses the virtual folder G2.
 Reopen the list after reconnecting. An online conversation can still be
 read-only. The phone controls how titles are truncated and how glyphs render.
 Physical validation is needed for each client and glasses firmware combination.
