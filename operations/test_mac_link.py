@@ -147,3 +147,74 @@ class MacLinkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mac_link.launch()
             self.assertEqual(execute.call_count, 1)
+
+    def extracted(self):
+        root = self.root / 'unpacked source'
+        (root / 'operations').mkdir(parents=True)
+        (root / 'gateway').mkdir()
+        for relative in ['operations/mac_link.py', 'gateway/mac-link.mjs', 'gateway/mac-protocol.mjs']:
+            dest = root / relative
+            dest.write_bytes((mac_link.HERE.parent / relative).read_bytes())
+            dest.chmod(0o664)
+        return root
+
+    def test_archive_permissions_never_propagate_to_private_connector(self):
+        root = self.extracted()
+        staged = []
+
+        def validate(args, **kwargs):
+            path = Path(args[1])
+            self.assertEqual(path.resolve(strict=True), path)
+            self.assertNotEqual(path, root / 'gateway/mac-link.mjs')
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            for name in mac_link.MODULES:
+                self.assertEqual((path.parent / name).stat().st_mode & 0o777, 0o600)
+                self.assertEqual((path.parent / name).read_bytes(), (root / 'gateway' / name).read_bytes())
+            staged.append(path)
+            return Mock(returncode=0)
+
+        self.validation.side_effect = validate
+        with patch.object(mac_link, 'HERE', root / 'operations'):
+            self.install()
+        self.assertFalse(staged[0].exists())
+        for name in (*mac_link.MODULES, 'launcher.py', 'link.json'):
+            self.assertEqual((self.directory / name).stat().st_mode & 0o777, 0o600)
+        self.assertEqual((root / 'operations/mac_link.py').stat().st_mode & 0o777, 0o664)
+        with self.assertRaises(common.BridgeError):
+            control.owned_file(root / 'gateway/mac-link.mjs')
+
+    def test_changed_archive_payload_is_refused_before_reading_pairing(self):
+        root = self.extracted()
+        with patch.object(mac_link, 'HERE', root / 'operations'):
+            for name in ('operations/mac_link.py', 'gateway/mac-link.mjs', 'gateway/mac-protocol.mjs'):
+                path = root / name
+                old = path.read_bytes()
+                path.write_bytes(old + b' ')
+                with self.assertRaisesRegex(common.BridgeError, 'resource changed'):
+                    self.install()
+                path.write_bytes(old)
+            path = root / 'gateway/mac-protocol.mjs'
+            path.rename(root / 'elsewhere')
+            path.symlink_to(root / 'elsewhere')
+            with self.assertRaises(OSError):
+                self.install()
+        self.assertFalse(self.loaded)
+        self.validation.assert_not_called()
+
+    def test_real_validator_refuses_invalid_credentials_under_symlinked_parent(self):
+        import shutil
+        import subprocess
+        sandbox = self.root / 'support-alias'
+        sandbox.symlink_to(self.support, target_is_directory=True)
+        self.release['nodeExecutable'] = str(Path(shutil.which('node')).resolve(strict=True))
+
+        def invoke(args, **kwargs):
+            with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=kwargs['env']) as proc:
+                proc.communicate(input=kwargs['input'], timeout=15)
+                return Mock(returncode=proc.returncode)
+
+        self.validation.side_effect = invoke
+        with self.assertRaisesRegex(common.BridgeError, 'Invalid server link pairing'):
+            mac_link.prepare(sandbox, {'activeRelease': {}, 'configPath': str(self.config)}, self.pairing, False)
+        self.assertFalse(self.loaded)

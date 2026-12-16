@@ -1,5 +1,12 @@
 # Change log
 
+## Control app 2.0.0 (build 19)
+
+- Fix the Mac updater when a source ZIP extracts with group-writable files.
+  Verify the three connector resources against the compatibility policy,
+  validate from a private copy, and normalize bundle permissions before signing.
+  Pairing files and installed credentials retain their own permission checks.
+
 ## Control app 2.0.0 (build 18) / bridge 1.0.0 / gateway 1.0.0
 
 - Add one private endpoint for server and Mac conversations. Keep stable IDs,

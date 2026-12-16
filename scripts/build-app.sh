@@ -23,6 +23,7 @@ if [[ -f "$ROOT/macos/Resources/AppIcon.icns" ]]; then
 fi
 /usr/bin/python3 - "$ROOT" "$APP" <<'PY'
 from pathlib import Path
+import hashlib
 import json
 import plistlib
 import shutil
@@ -34,7 +35,18 @@ info = plistlib.loads(plist_path.read_bytes())
 info['CFBundleShortVersionString'] = policy['appVersion']
 info['CFBundleVersion'] = policy['appBuild']
 plist_path.write_bytes(plistlib.dumps(info))
-shutil.copy2(root / 'compatibility.json', app / 'Contents/Resources/compatibility.json')
+def copy_resource(source, destination):
+    if source.is_symlink() or destination.is_symlink():
+        raise ValueError('Unexpected resource link')
+    data = source.read_bytes()
+    expected = policy['macLinkSha256'].get(source.name)
+    if expected and hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError('Unexpected connector resource: ' + source.name)
+    destination.write_bytes(data)
+    destination.chmod(0o644)
+
+
+copy_resource(root / 'compatibility.json', app / 'Contents/Resources/compatibility.json')
 destination = app / 'Contents/Resources/operations'
 for stale in destination.iterdir():
     if stale.is_dir():
@@ -43,15 +55,15 @@ for stale in destination.iterdir():
         stale.unlink()
 for source in sorted((root / 'operations').glob('*.py')):
     if not source.name.startswith('test_'):
-        shutil.copy2(source, destination / source.name)
-shutil.copy2(root / 'compatibility.json', destination / 'compatibility.json')
+        copy_resource(source, destination / source.name)
+copy_resource(root / 'compatibility.json', destination / 'compatibility.json')
 # Keep the optional Mac connector separate from the frozen desktop bridge.
 gateway = app / 'Contents/Resources/gateway'
 if gateway.exists():
     shutil.rmtree(gateway)
 gateway.mkdir()
 for name in ('mac-link.mjs', 'mac-protocol.mjs'):
-    shutil.copy2(root / 'gateway' / name, gateway / name)
+    copy_resource(root / 'gateway' / name, gateway / name)
 PY
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
 /usr/bin/codesign --force --sign - "$APP"

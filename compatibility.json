@@ -1,11 +1,16 @@
 {
   "bridgeVersion": "1.0.0",
   "appVersion": "2.0.0",
-  "appBuild": "18",
+  "appBuild": "19",
   "evenTerminalVersion": "0.10.4",
   "nodeVersion": "v26.15.0",
   "frozenNodeVersions": {
     "v26.9.0": ["0.1", "0.2", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.2.8", "0.2.9", "0.3.0", "0.3.1", "0.3.2", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.4.4", "0.4.5", "0.4.6", "0.4.7", "0.4.8", "0.4.9"]
+  },
+  "macLinkSha256": {
+    "mac_link.py": "ba3ef23a7bfcb794a3e3326aa0ac1bd7b7ae986ccca1b0724eaa8022ece426a0",
+    "mac-link.mjs": "8a3af6c3db8fdf19eeff7aa9893203099a5ee74f187cfb7e5200f53bcaaa64d8",
+    "mac-protocol.mjs": "6e7450980b8ba1053fbb6486a892467d93087f075ae56e8e4a412591ce6f6d30"
   },
   "desktop": {
     "version": "26.915.31945",

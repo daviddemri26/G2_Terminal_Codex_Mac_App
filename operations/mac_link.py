@@ -59,6 +59,7 @@ if __name__ == '__main__' and sys.argv[1:] == ['--launch']:
 import common
 import control
 import manage
+from compatibility import POLICY
 
 
 def plist_path():
@@ -129,13 +130,30 @@ def write(path, contents):
         Path(temp).unlink(missing_ok=True)
 
 
+def resource(path):
+    """Read reviewed distribution bytes without treating ZIP modes as installed permissions."""
+    if path.parent.is_symlink():
+        raise ValueError('Unexpected connector directory.')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1
+                or meta.st_size > 1024 * 1024):
+            raise ValueError('Unexpected connector resource.')
+        data = stream.read(1024 * 1024 + 1)
+    if hashlib.sha256(data).hexdigest() != POLICY['macLinkSha256'][path.name]:
+        raise common.BridgeError('Connector resource changed. Download a fresh copy of the reviewed update.')
+    return data
+
+
 def prepare(support, record, pairing, allow_writes):
     _, release = common.validate_release(support, record['activeRelease'])
     node = Path(release['nodeExecutable'])
     if not node.is_absolute() or release['nodeVersion'] != common.EXPECTED_NODE_VERSION:
         raise common.BridgeError('Update the managed bridge first.')
     source = HERE.parent / 'gateway'
-    files = {name: control.owned_file(source / name).read_bytes() for name in MODULES}
+    files = {name: resource(source / name) for name in MODULES}
+    launcher = resource(HERE / 'mac_link.py')
     # Safari can create a downloaded file with mode 0644. Keep a descriptor to
     # that exact inode while validating and tightening it. Reject links, group
     # writes, device files, unexpected owners and unrelated JSON.
@@ -152,8 +170,13 @@ def prepare(support, record, pairing, allow_writes):
         settings.update(configPath=record['configPath'], bridgeVersion=release['bridgeVersion'],
                         allowWrites=allow_writes)
         encoded = json.dumps(settings).encode()
-        result = subprocess.run([str(node), str(source / MODULES[0]), '--validate'], input=encoded,
-                                timeout=15, capture_output=True, env=common.command_environment())
+        # Never execute paths in the extracted ZIP. Validate the exact bytes
+        # that will be frozen, including the sibling module imported by Node.
+        with tempfile.TemporaryDirectory(dir=support) as stage:
+            for name, contents in files.items():
+                write(Path(stage, name), contents)
+            result = subprocess.run([str(node), str(Path(stage, MODULES[0]).resolve(strict=True)), '--validate'], input=encoded,
+                                    timeout=15, capture_output=True, env=common.command_environment())
         if result.returncode:
             raise common.BridgeError('Invalid server link pairing.')
         if m.st_mode & 0o077:
@@ -162,7 +185,7 @@ def prepare(support, record, pairing, allow_writes):
     manifest = {'node': str(node), 'nodeSha256': checksum(node),
                 'files': {name: hashlib.sha256(contents).hexdigest() for name, contents in files.items()}}
     files['manifest.json'] = json.dumps(manifest).encode()
-    files['launcher.py'] = control.owned_file(Path(__file__)).read_bytes()
+    files['launcher.py'] = launcher
     return files
 
 
