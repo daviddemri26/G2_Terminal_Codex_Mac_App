@@ -22,7 +22,7 @@ class NodeSetupTests(unittest.TestCase):
                  patch.object(node_setup.urllib.request, 'urlopen') as download:
                 result = node_setup.ensure_node(support=support, machine='arm64')
             self.assertFalse(result['ready'])
-            self.assertIn('https://nodejs.org/dist/v26.9.0/', result['source'])
+            self.assertIn('https://nodejs.org/dist/v26.15.0/', result['source'])
             self.assertFalse(support.exists())
             download.assert_not_called()
 
@@ -54,7 +54,7 @@ class NodeSetupTests(unittest.TestCase):
 
     def test_bad_download_checksum_leaves_no_installed_runtime(self):
         class Response(io.BytesIO):
-            url = 'https://nodejs.org/dist/v26.9.0/node-v26.9.0-darwin-arm64.tar.gz'
+            url = 'https://nodejs.org/dist/v26.15.0/node-v26.15.0-darwin-arm64.tar.gz'
         with tempfile.TemporaryDirectory() as directory:
             support = Path(directory) / 'support'
             with patch.object(node_setup.platform, 'system', return_value='Darwin'), \
@@ -62,7 +62,7 @@ class NodeSetupTests(unittest.TestCase):
                  patch.object(node_setup.urllib.request, 'urlopen', return_value=Response(b'untrusted archive')):
                 with self.assertRaisesRegex(node_setup.BridgeError, 'checksum'):
                     node_setup.ensure_node(apply=True, support=support, machine='arm64')
-            self.assertFalse((support / 'tools/node-v26.9.0-darwin-arm64').exists())
+            self.assertFalse((support / 'tools/node-v26.15.0-darwin-arm64').exists())
 
 
 if __name__ == '__main__':

@@ -45,6 +45,13 @@ for source in sorted((root / 'operations').glob('*.py')):
     if not source.name.startswith('test_'):
         shutil.copy2(source, destination / source.name)
 shutil.copy2(root / 'compatibility.json', destination / 'compatibility.json')
+# Keep the optional Mac connector separate from the frozen desktop bridge.
+gateway = app / 'Contents/Resources/gateway'
+if gateway.exists():
+    shutil.rmtree(gateway)
+gateway.mkdir()
+for name in ('mac-link.mjs', 'mac-protocol.mjs'):
+    shutil.copy2(root / 'gateway' / name, gateway / name)
 PY
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
 /usr/bin/codesign --force --sign - "$APP"

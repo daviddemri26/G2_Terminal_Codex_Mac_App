@@ -51,6 +51,11 @@ def build(root=ROOT):
     project = json.loads((root / 'package.json').read_text())
     if project['version'] != compatibility['bridgeVersion'] or lock['packages']['']['version'] != project['version']:
         raise ValueError('The package versions and compatibility.json disagree.')
+    node = project['engines']['node']
+    if ('v' + node != compatibility['nodeVersion'] or lock['packages']['']['engines']['node'] != node
+            or specification['version'] != compatibility['evenTerminalVersion']
+            or project['dependencies'][specification['name']] != specification['version']):
+        raise ValueError('The desktop dependency pins and compatibility.json disagree.')
     build_dir = root / '.build'
     if build_dir.is_symlink():
         raise ValueError('.build must be a local directory, not a symbolic link.')

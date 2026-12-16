@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import CoreImage.CIFilterBuiltins
 
 @MainActor
 final class BridgeModel: ObservableObject {
+    @Published private(set) var serverLink: ServerLinkStatus?
     @Published private(set) var snapshot: BridgeSnapshot?
     @Published private(set) var isRefreshing = false
     @Published private(set) var busyAction: String?
@@ -74,6 +76,45 @@ final class BridgeModel: ObservableObject {
         NSWorkspace.shared.open(URL(string: "https://daviddemri26.github.io/G2_Terminal_Codex_Mac_App/")!)
     }
 
+    private func linkCommand(_ arguments: [String]) async throws -> ServerLinkStatus {
+        guard let base = Bundle.main.resourceURL else { throw ControlFailure.message("Missing server link files.") }
+        let script = base.appendingPathComponent("operations/mac_link.py")
+        let result = try await CommandRunner.run(executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: [script.path] + arguments, timeout: arguments.first == "status" ? 8 : 180)
+        guard result.exitCode == 0 else {
+            throw ControlFailure.message("Check that the pairing file is private, the bridge is up to date and there are no pending messages.")
+        }
+        return try JSONDecoder().decode(ServerLinkStatus.self, from: result.stdout)
+    }
+
+    func importServerLink() {
+        guard canMutate else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Connect"
+        panel.message = "Choose your private mac-link.json from SweetServer. The server will have read-only access to your Mac conversations."
+        busyAction = "import-server-link"
+        let selection = panel.runModal()
+        busyAction = nil
+        guard selection == .OK, let url = panel.url else { return }
+        changeServerLink(["install", url.path])
+    }
+
+    func changeServerLink(_ arguments: [String]) {
+        guard canMutate else { return }
+        busyAction = "server-link"
+        notice = nil
+        Task {
+            do {
+                serverLink = try await linkCommand(arguments)
+                notice = serverLink?.running == true ? "Server link enabled. It will reconnect automatically." : "Server link stopped."
+            } catch { operationError = error.localizedDescription }
+            busyAction = nil
+            await refresh()
+        }
+    }
+
     func showPairing() {
         guard !preview, busyAction == nil, snapshot?.installed == true,
               snapshot?.running == true, snapshot?.networkAvailable == true else { return }
@@ -121,6 +162,7 @@ final class BridgeModel: ObservableObject {
             statusError = nil
             lastRefresh = Date()
         } catch { statusError = error.localizedDescription }
+        serverLink = try? await linkCommand(["status"])
     }
 
     func perform(_ action: String, preferences: [String: Bool]? = nil) {

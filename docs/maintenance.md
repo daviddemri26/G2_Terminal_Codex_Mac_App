@@ -26,19 +26,26 @@ use the [adoption procedure](migration.md) to preserve its running processes and
 previous release. The following procedure is for an actual runtime replacement or
 an initial installation after its local configuration and prerequisites exist.
 
-First restore, build, and pass offline checks as described in
-[development](development.md). From the repository root:
+Keep Node 26.9.0 at its recorded path for the old frozen release. The Mac
+installer can download and verify Node 26.15.0 in a separate directory when
+the version on your path differs. From the repository root, select the
+reviewed executable and use it for all subsequent commands in the same shell.
 
 ```sh
-python3 operations/manage.py install --source "$PWD/.build/runtime"
+NODE_BIN="$(python3 scripts/ensure-node.py --apply --path-only)" && export PATH="$(dirname "$NODE_BIN"):$PATH"
 ```
 
-Without `--apply`, this prints the intended action and does not stage or replace
-anything. After reviewing the built candidate within the authorized maintenance
-scope, apply it:
+Restore, build and pass the offline checks in [development](development.md).
+Preview the runtime installation without staging a new release.
 
 ```sh
-python3 operations/manage.py install --source "$PWD/.build/runtime" --apply
+python3 operations/manage.py install --source "$PWD/.build/runtime" --node "$NODE_BIN"
+```
+
+After reviewing the candidate, install it when the service is idle.
+
+```sh
+python3 operations/manage.py install --source "$PWD/.build/runtime" --node "$NODE_BIN" --apply
 ```
 
 The manager verifies compatibility and stages a full release while the old service
@@ -102,7 +109,7 @@ For an authorized update while a conversation is active, a bounded worker can wa
 for three consecutive idle observations before invoking the normal guarded manager:
 
 ```sh
-python3 scripts/install-when-idle.py --source "$PWD/.build/runtime" --apply
+python3 scripts/install-when-idle.py --source "$PWD/.build/runtime" --node "$NODE_BIN" --apply
 ```
 
 This waits at most 20 minutes by default. It cancels if the installed release or

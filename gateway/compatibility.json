@@ -1,0 +1,25 @@
+{
+  "name": "@evenrealities/even-terminal",
+  "version": "0.20.1",
+  "purpose": "Read-only HTTP protocol reference. Never launch, install or patch it for a user profile.",
+  "tarball": "https://registry.npmjs.org/@evenrealities/even-terminal/-/even-terminal-0.20.1.tgz",
+  "integrity": "sha512-H+umnvhOq9CtqMaDfOFECQEv2ZPBJIcchQjAXEnOy5UA+K6eWsXF8HfQlh9tJB0jnCUn8GRqRsDwric82PoW+w==",
+  "sha256": {
+    "package.json": "d8e4ac4e31f0f334eba8971aa75d87986ab791112226f6b207f061f5dda33328",
+    "dist/main.js": "57f7a42c32be3096332b4dd8531d1112f186622480de34045838984141bdb699",
+    "README.md": "c42b890a980f17628c974713375e56067cdcbd98aaf9df4eb58d2ae2e04470b7"
+  },
+  "clientRoutes": [
+    "GET /api/providers",
+    "GET /api/info",
+    "POST /api/prompt",
+    "POST /api/interrupt",
+    "POST /api/permission-response",
+    "POST /api/question-response",
+    "GET /api/status",
+    "GET /api/sessions",
+    "GET /api/sessions/:id/history",
+    "GET /api/messages",
+    "GET /api/events"
+  ]
+}

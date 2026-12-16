@@ -79,6 +79,30 @@ class OperationsTests(unittest.TestCase):
             with self.assertRaisesRegex(common.BridgeError, 'Node.js was updated'):
                 common.validate_release(self.support, reference)
 
+    def test_frozen_release_retains_only_its_reviewed_rollback_pin(self):
+        reference = self.release()
+        path = self.support / 'releases' / reference['name'] / 'manifest.json'
+        manifest = common.read_json(path)
+        manifest.update(bridgeVersion='G2 Desktop Bridge 0.4.9', nodeVersion='v26.9.0')
+        common.atomic_json(path, manifest)
+        reference['manifestSha256'] = common.digest(path)
+        with patch.object(common, 'command_output', return_value='v26.9.0'):
+            self.assertEqual(common.validate_release(self.support, reference)[1], manifest)
+        with patch.object(common, 'command_output', return_value=common.EXPECTED_NODE_VERSION):
+            with self.assertRaisesRegex(common.BridgeError, 'Node.js was updated'):
+                common.validate_release(self.support, reference)
+        for bridge, node in ((manage.INSTALL_VERSION, 'v26.9.0'), ('G2 Desktop Bridge 0.4.9', 'v26.8.0'),
+                             ('G2 Desktop Bridge unknown', 'v26.9.0')):
+            with self.subTest(bridge=bridge, node=node):
+                manifest.update(bridgeVersion=bridge, nodeVersion=node)
+                common.atomic_json(path, manifest)
+                reference['manifestSha256'] = common.digest(path)
+                with self.assertRaisesRegex(common.BridgeError, 'unreviewed Node.js'):
+                    common.validate_release(self.support, reference, node_check=False)
+        with patch.object(manage, 'command_output', return_value='v26.9.0'):
+            with self.assertRaisesRegex(common.BridgeError, 'reviewed version'):
+                manage.prepare_release(self.source, self.support, '/test/node')
+
     def test_reviewed_node_pin_matches_repository_compatibility(self):
         compatibility = common.read_json(Path(__file__).resolve().parent.parent / 'compatibility.json')
         self.assertEqual(common.EXPECTED_NODE_VERSION, compatibility['nodeVersion'])
@@ -203,6 +227,7 @@ class OperationsTests(unittest.TestCase):
             'G2 Desktop Bridge 0.2.7', 'G2 Desktop Bridge 0.2.8', 'G2 Desktop Bridge 0.2.9',
             'G2 Desktop Bridge 0.3.0', 'G2 Desktop Bridge 0.3.1', 'G2 Desktop Bridge 0.3.2', 'G2 Desktop Bridge 0.4.0', 'G2 Desktop Bridge 0.4.1', 'G2 Desktop Bridge 0.4.2', 'G2 Desktop Bridge 0.4.3',
             'G2 Desktop Bridge 0.4.4', 'G2 Desktop Bridge 0.4.5', 'G2 Desktop Bridge 0.4.6', 'G2 Desktop Bridge 0.4.7', 'G2 Desktop Bridge 0.4.8', 'G2 Desktop Bridge 0.4.9',
+            'G2 Desktop Bridge 1.0.0',
         })
         self.assertIn(manage.INSTALL_VERSION, manage.VERSIONS)
 

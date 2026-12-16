@@ -50,7 +50,7 @@ const fingerprintOf = menu => createHash('sha256').update(JSON.stringify([
  * The provider must revalidate the current turn and queue before mutation.
  */
 export function createLocalMenu({ stage, presentationNumber, turnId, draftText, mode = 'steer',
-  queueEntries = [], queuePaused = false, selectedId } = {}) {
+  queueEntries = [], queuePaused = false, selectedId, server = false } = {}) {
   if (!stages.has(stage)) fail('This local menu is not supported.', 'CLIENT_UNSUPPORTED_ACTION');
   if (!['steer', 'send'].includes(mode) || (stage === 'interrupt' && mode !== 'steer')) {
     fail('This local input mode is not supported.', 'CLIENT_UNSUPPORTED_ACTION');
@@ -114,6 +114,16 @@ export function createLocalMenu({ stage, presentationNumber, turnId, draftText, 
       ...(['queued', 'paused'].includes(selected.phase) ? [{ id: 'remove', label: 'Remove', description: 'Remove this waiting prompt without sending it.' }] : []),
       { id: 'back', label: 'Back', description: 'Return to the queue.' },
     ];
+  }
+  if (server) {
+    const adapt = value => value.replace('The Codex Mac App', 'Codex on the server')
+      .replace('the Mac', 'the server');
+    // Preserve dictation and queued text byte for byte.
+    if (stage === 'interrupt' || stage === 'draft') {
+      const end = stage === 'draft' ? description.length - draftText.length : description.length;
+      description = adapt(description.slice(0, end)) + description.slice(end);
+      choices = choices.map(choice => ({ ...choice, description: adapt(choice.description) }));
+    }
   }
   const id = `local-interaction:${randomUUID()}`;
   const action = { id, kind: 'option-picker', supported: true, localOnly: true, title, description, choices };

@@ -133,7 +133,8 @@ class SetupTests(unittest.TestCase):
     def test_pair_matches_upstream_url_contract_and_does_not_change_config(self):
         config = self.write_config('lan')
         before = self.config.read_bytes()
-        manifest = {'nodeExecutable': '/reviewed/node', 'bridgeVersion': 'G2 Desktop Bridge test'}
+        manifest = {'nodeExecutable': '/reviewed/node', 'nodeVersion': common.EXPECTED_NODE_VERSION,
+                    'bridgeVersion': 'G2 Desktop Bridge test'}
         with patch.object(setup.control, 'installation', return_value=self.record), \
              patch.object(setup.control, 'release_summary', return_value=manifest), \
              patch.object(common, 'command_output', return_value=common.EXPECTED_NODE_VERSION), \
@@ -149,7 +150,8 @@ class SetupTests(unittest.TestCase):
 
     def test_pair_wrong_live_service_cannot_disclose_token(self):
         self.write_config()
-        manifest = {'nodeExecutable': '/reviewed/node', 'bridgeVersion': 'G2 Desktop Bridge test'}
+        manifest = {'nodeExecutable': '/reviewed/node', 'nodeVersion': common.EXPECTED_NODE_VERSION,
+                    'bridgeVersion': 'G2 Desktop Bridge test'}
         with patch.object(setup.control, 'installation', return_value=self.record), \
              patch.object(setup.control, 'release_summary', return_value=manifest), \
              patch.object(common, 'command_output', return_value=common.EXPECTED_NODE_VERSION), \

@@ -82,7 +82,7 @@ Finish Apple's installation dialog before continuing. This is a one-time setup
 step in macOS Terminal; it does not install or run Codex CLI. If the tools are
 already installed, you can continue.
 
-The installer uses Node 26.9.0 to run the bridge. If that exact version is not
+The installer uses Node 26.15.0 to run the bridge. If that exact version is not
 available, it obtains the official pinned download and checks its recorded
 checksum. You do not have to set up Homebrew or install a global npm package.
 
