@@ -205,7 +205,7 @@ def pair(support=common.DEFAULT_SUPPORT, reveal=False):
     record = control.installation(support)
     config = existing_config(record['configPath'])
     manifest = control.release_summary(support, record['activeRelease'])
-    if common.command_output([manifest['nodeExecutable'], '--version']) != common.EXPECTED_NODE_VERSION:
+    if common.command_output([manifest['nodeExecutable'], '--version']) != manifest['nodeVersion']:
         raise common.BridgeError('The installed Node runtime changed. Check compatibility before pairing.')
     mode = config['network']['mode']
     address = network_address(config, manifest['nodeExecutable'])

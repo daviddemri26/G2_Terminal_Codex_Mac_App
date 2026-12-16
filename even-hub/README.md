@@ -14,7 +14,7 @@ browser. There is no documented system-browser or application-launch promise.
 
 ## Isolated development
 
-Use Node **26.9.0** and run these commands from this directory:
+Use Node **26.15.0** and run these commands from this directory:
 
 ```sh
 npm ci --ignore-scripts

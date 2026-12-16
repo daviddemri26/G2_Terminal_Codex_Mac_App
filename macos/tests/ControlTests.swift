@@ -7,6 +7,12 @@ enum ControlTests {
     }
 
     static func main() async throws {
+        let linkData = Data(#"{"installed":true,"running":true,"allowWrites":false,"state":"bridge-unavailable"}"#.utf8)
+        let link = try JSONDecoder().decode(ServerLinkStatus.self, from: linkData)
+        try require(!link.allowWrites && link.label == "Waiting for local bridge",
+                    "A loaded server link cannot imply write access or a healthy local bridge")
+        let unknownLink = ServerLinkStatus(state: "future", installed: true, running: true, allowWrites: true)
+        try require(unknownLink.label == "Status unavailable", "An unknown link state cannot imply readiness")
         let ready = BridgeSnapshot.preview
         try require(ready.isReady, "Preview ready state should be available")
         let formatting = TextFormatting.original

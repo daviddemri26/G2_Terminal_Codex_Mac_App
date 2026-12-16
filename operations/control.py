@@ -218,7 +218,7 @@ def release_summary(support, reference):
     manifest = read_record(path)
     if manifest.get('bridgeVersion') not in manage.VERSIONS:
         raise common.BridgeError('The installed bridge version is not reviewed.')
-    if manifest.get('nodeVersion') != common.EXPECTED_NODE_VERSION:
+    if not common.reviewed_frozen_runtime(manifest):
         raise common.BridgeError('The installed Node.js version is not reviewed.')
     return manifest
 

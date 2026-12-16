@@ -1,4 +1,24 @@
-# Even Terminal for Codex Mac App
+# Even Terminal for Codex on a private server and Mac
+
+## Server connection
+
+Pair Even Terminal on iPhone with the private gateway once. New conversations
+run on the server. The optional Mac link connects outbound when the Mac wakes.
+Keep the phone connected to the private network. The separate Even AI chatbot
+does not route Terminal messages.
+
+- **●** identifies the server and **■** identifies the Mac. The list follows
+  activity across both hosts. A backslash after the symbol indicates an offline host.
+- Existing server conversations may be read-only. A server adapter decides
+  which threads can receive input. A new thread stays on the server.
+- Mac conversations require verified local ownership. Mac actions are off
+  until enabled on the Mac. A sleeping Mac never reroutes a message to the server.
+
+Read the [gateway contract](gateway/README.md) and
+[connect the Mac](gateway/mac.md). Server provisioning is managed separately.
+The phone and glasses applications remain vendor software.
+
+## Direct Mac connection
 
 **One conversation across Codex Mac App, Remote on iPhone, and Even G2 glasses.**
 

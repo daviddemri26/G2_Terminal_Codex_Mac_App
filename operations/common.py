@@ -15,7 +15,7 @@ import time
 import urllib.request
 from desktop_location import desktop_build as installed_desktop_build
 from desktop_location import desktop_present
-from compatibility import EXPECTED_BUILD, EXPECTED_NODE_VERSION
+from compatibility import EXPECTED_BUILD, EXPECTED_NODE_VERSION, reviewed_frozen_runtime
 
 LABEL = 'com.evencodex.desktop-bridge'
 DEFAULT_SUPPORT = Path.home() / 'Library/Application Support/EvenCodexBridge'
@@ -253,7 +253,7 @@ def validate_release(support, reference, node_check=True):
     if digest(manifest_path) != reference.get('manifestSha256'):
         raise BridgeError('The bridge verification record changed. Reinstall a verified release.')
     manifest = read_json(manifest_path)
-    if manifest.get('nodeVersion') != EXPECTED_NODE_VERSION:
+    if not reviewed_frozen_runtime(manifest):
         raise BridgeError('This release uses an unreviewed Node.js version. Validate compatibility before installation or restart.')
     files = manifest.get('files', {})
     package = root / 'package'

@@ -1,5 +1,24 @@
 # Change log
 
+## Control app 2.0.0 (build 19)
+
+- Fix the Mac updater when a source ZIP extracts with group-writable files.
+  Verify the three connector resources against the compatibility policy,
+  validate from a private copy, and normalize bundle permissions before signing.
+  Pairing files and installed credentials retain their own permission checks.
+
+## Control app 2.0.0 (build 18) / bridge 1.0.0 / gateway 1.0.0
+
+- Add one private endpoint for server and Mac conversations. Keep stable IDs,
+  show compact availability marks and preserve recency across reconnects.
+- Add a mutually authenticated outbound Mac connection with launchd recovery,
+  account checks and explicit local permission to allow actions.
+- Persist queued server prompts and delivery reservations. Stop on a missing
+  acknowledgment and retain only conversation metadata for offline lists.
+- Pin Node 26.15.0 and verify the Even Terminal 0.20.1 protocol reference.
+  The separate direct Mac profile retains its compatible patched 0.10.4 runtime.
+- Verify the gateway on Linux and macOS alongside existing bridge tests.
+
 ## Control app 1.2.9 (build 17) / bridge 0.4.9
 
 - Preserve the dictation dialog when a phone reconnects. Signal submission

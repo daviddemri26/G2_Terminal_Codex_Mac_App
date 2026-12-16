@@ -1,4 +1,4 @@
-name: Verify bridge and Mac app
+name: Verify gateway, desktop bridge and Mac app
 
 on:
   push:
@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
@@ -19,13 +23,23 @@ jobs:
         with:
           node-version-file: .node-version
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            gateway/package-lock.json
       - name: Install pinned dependencies without lifecycle scripts
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Build and run isolated tests
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix gateway ci --ignore-scripts --no-audit --no-fund
+      - name: Verify the upstream Terminal protocol archive without running it
+        if: runner.os == 'Linux'
+        run: npm --prefix gateway run verify:reference
+      - name: Build and run isolated tests including the gateway
         run: npm run check
       - name: Build local Mac application
+        if: runner.os == 'macOS'
         run: bash scripts/build-app.sh
       - name: Check native status and command handling
+        if: runner.os == 'macOS'
         run: bash macos/tests/run.sh
       - name: Verify repository formatting
         run: git diff --check

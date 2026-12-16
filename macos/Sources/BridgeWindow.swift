@@ -34,6 +34,7 @@ struct BridgeWindow: View {
     @ObservedObject var model: BridgeModel
     @State private var selection: Section = .overview
     @State private var confirmsRollback = false
+    @State private var confirmsServerAccess = false
     @State private var confirmsStop = false
     @State private var textDraft = TextFormatting.original
 
@@ -395,8 +396,62 @@ struct BridgeWindow: View {
         }.onAppear { textDraft = snapshot.textFormatting ?? .original }
     }
 
+    private var serverLink: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Label("SweetServer", systemImage: "server.rack").font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text(model.serverLink?.label ?? "Status unavailable")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(model.serverLink?.state == "online" ? Palette.accent : Palette.secondary)
+            }
+            Text("Pair Even Terminal on your phone with SweetServer. Import the private Mac link here to include conversations from this Mac. Server conversations stay available when the Mac sleeps.")
+                .font(.system(size: 12)).foregroundStyle(Palette.secondary).lineSpacing(4)
+            if let link = model.serverLink, link.installed {
+                if link.state.hasPrefix("account-") {
+                    Text(link.state == "account-changed"
+                         ? "The conversation owner has changed. Use a new private server pairing for this account."
+                         : "Check that Codex Mac App has an existing conversation with a known owner. The link pauses if the local index contains multiple owners.")
+                        .font(.system(size: 12)).foregroundStyle(Color.orange).lineSpacing(4)
+                }
+                Text(link.allowWrites ? "Remote actions enabled" : "Read-only access")
+                    .font(.system(size: 12, weight: .semibold))
+                HStack {
+                    Button(link.running ? "Stop link" : "Start link") {
+                        model.changeServerLink([link.running ? "stop" : "start"])
+                    }
+                    if link.running {
+                        Button("Restart") { model.changeServerLink(["restart"]) }
+                        Button(link.allowWrites ? "Make read-only" : "Allow actions…") {
+                            if link.allowWrites { model.changeServerLink(["access"]) }
+                            else { confirmsServerAccess = true }
+                        }.disabled(!link.allowWrites && link.state != "online")
+                    }
+                    Button("Replace pairing…") { model.importServerLink() }
+                }
+                .buttonStyle(BridgeButtonStyle()).disabled(!model.canMutate)
+                Text(link.running ? "Starts at login. Stopping the link also turns off automatic startup." : "Automatic startup is off.")
+                    .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+            } else {
+                Button("Import private link…") { model.importServerLink() }
+                    .buttonStyle(BridgeButtonStyle(primary: true))
+                    .disabled(!model.canMutate || model.serverLink == nil)
+                    .accessibilityIdentifier("import-server-link")
+            }
+        }
+        .padding(20).frame(maxWidth: .infinity, alignment: .leading).panel()
+        .alert("Allow remote actions on this Mac?", isPresented: $confirmsServerAccess) {
+            Button("Allow actions") { model.changeServerLink(["access", "--allow-writes"]) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("SweetServer can send instructions, interrupt tasks and respond to questions and approvals in existing Codex Mac App conversations.")
+        }
+    }
+
     private func connect(_ snapshot: BridgeSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 18) {
+            serverLink
+            Text("Direct connection to this Mac").font(.system(size: 14, weight: .semibold))
             VStack(alignment: .leading, spacing: 18) {
                 connectionStep("1", title: "Open the Codex Mac App", detail: "Use the Mac App you already know. Sign in and open a conversation; no separate Codex terminal session is needed.")
                 connectionStep("2", title: networkTitle(snapshot), detail: snapshot.networkMode == "tailscale" || snapshot.networkMode == nil
@@ -405,14 +460,14 @@ struct BridgeWindow: View {
                 connectionStep("3", title: "Pair Even Terminal", detail: "Enable Terminal Mode in the Even app on your phone, then scan your private pairing code. Keep the Mac awake while using the bridge.")
             }.padding(23).panel()
             HStack(spacing: 10) {
-                Button { model.showPairing() } label: { Label("Show pairing code", systemImage: "qrcode") }
+                Button { model.showPairing() } label: { Label("Show direct Mac code", systemImage: "qrcode") }
                     .buttonStyle(BridgeButtonStyle(primary: true))
                     .disabled(model.preview || model.busyAction != nil || !snapshot.installed || !snapshot.running || !snapshot.networkAvailable)
                     .accessibilityIdentifier("show-pairing")
                 Button { model.openGuide() } label: { Label("Step-by-step guide", systemImage: "book") }
                     .buttonStyle(BridgeButtonStyle())
             }
-            Text("Already paired? Keep using your saved host. Moving this app or changing text settings does not require pairing again.")
+            Text("This code connects your phone directly to the Mac. Keep the SweetServer pairing for access to both locations.")
                 .font(.system(size: 11)).foregroundStyle(Palette.secondary).lineSpacing(4)
             VStack(alignment: .leading, spacing: 8) {
                 Text("Compatibility by function").font(.system(size: 13, weight: .semibold))

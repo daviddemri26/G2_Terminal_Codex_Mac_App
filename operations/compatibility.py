@@ -19,3 +19,15 @@ EXPECTED_NODE_VERSION = POLICY['nodeVersion']
 INSTALL_VERSION = 'G2 Desktop Bridge ' + POLICY['bridgeVersion']
 BRIDGE_VERSIONS = tuple('G2 Desktop Bridge ' + version for version in POLICY['bridgeVersions'])
 FORMATTING_VERSIONS = tuple('G2 Desktop Bridge ' + version for version in POLICY['formattingBridgeVersions'])
+
+
+def reviewed_frozen_runtime(manifest):
+    """Accept an older Node pin only for its reviewed, already frozen releases."""
+    bridge = manifest.get('bridgeVersion')
+    node = manifest.get('nodeVersion')
+    if bridge not in BRIDGE_VERSIONS or not isinstance(node, str):
+        return False
+    if node == EXPECTED_NODE_VERSION:
+        return True
+    legacy = POLICY['frozenNodeVersions'].get(node, ())
+    return bridge != INSTALL_VERSION and bridge.removeprefix('G2 Desktop Bridge ') in legacy

@@ -4,6 +4,42 @@ Use Even Terminal for Codex Mac App for ordinary status, start/stop, launch-at-l
 and rollback. Runtime updates are reviewed local installations; there is no remote
 update feed or automatic download of GitHub code.
 
+## Update an existing managed Mac installation
+
+Download the complete reviewed source and unzip it in a fresh directory.
+Keep the Codex Mac App running. Quit the **Even Terminal for Codex Mac App**
+controller with ⌘Q, then double-click **Update Even Terminal for Codex Mac
+App.command** in Finder. Opening this file starts the update. Keep the
+Terminal window open until it reports that both components passed verification.
+
+The updater recognizes a single signed controller in `/Applications` or
+`~/Applications` and uses the existing managed installation for the signed-in
+Mac user. It checks the old release and its Node executable before building
+the new release. It restores pinned packages with lifecycle scripts disabled,
+runs the offline suites and native checks, and waits up to five minutes for
+the controller window process to quit. The existing update queue then waits
+up to 20 minutes for three consecutive idle checks. It never forces a quit or
+retries an uncertain delivery.
+
+The updater checks the bridge, its rollback release and local settings before
+replacing the controller in the same Applications folder. The old app is
+saved under `~/Library/Application Support/EvenCodexBridge/app-backups`.
+If the bridge verifies but the controller replacement fails, close the
+controller and reopen the same updater. It skips a matching runtime to
+preserve the original rollback. A failed idle check leaves the controller
+untouched. Leave the old Node executable in place for rollback.
+
+Pairing, launch-at-login and formatting preferences remain in place. The
+updater does not import private links, enable write access or send prompts.
+Once the controller opens, follow [Connect the Mac](../gateway/mac.md) to
+import your private link explicitly. Device connectivity still needs a test
+from the phone and glasses.
+
+To inspect the prerequisites without starting an update, run
+`/usr/bin/python3 -IB scripts/guided-update.py --check` from the repository
+root. Using `--apply` starts the same update as the Finder launcher. The
+separate **Install** launcher is for new installations.
+
 ## Read status first
 
 These commands do not submit prompts or change the service:
@@ -26,19 +62,26 @@ use the [adoption procedure](migration.md) to preserve its running processes and
 previous release. The following procedure is for an actual runtime replacement or
 an initial installation after its local configuration and prerequisites exist.
 
-First restore, build, and pass offline checks as described in
-[development](development.md). From the repository root:
+Keep Node 26.9.0 at its recorded path for the old frozen release. The Mac
+installer can download and verify Node 26.15.0 in a separate directory when
+the version on your path differs. From the repository root, select the
+reviewed executable and use it for all subsequent commands in the same shell.
 
 ```sh
-python3 operations/manage.py install --source "$PWD/.build/runtime"
+NODE_BIN="$(python3 scripts/ensure-node.py --apply --path-only)" && export PATH="$(dirname "$NODE_BIN"):$PATH"
 ```
 
-Without `--apply`, this prints the intended action and does not stage or replace
-anything. After reviewing the built candidate within the authorized maintenance
-scope, apply it:
+Restore, build and pass the offline checks in [development](development.md).
+Preview the runtime installation without staging a new release.
 
 ```sh
-python3 operations/manage.py install --source "$PWD/.build/runtime" --apply
+python3 operations/manage.py install --source "$PWD/.build/runtime" --node "$NODE_BIN"
+```
+
+After reviewing the candidate, install it when the service is idle.
+
+```sh
+python3 operations/manage.py install --source "$PWD/.build/runtime" --node "$NODE_BIN" --apply
 ```
 
 The manager verifies compatibility and stages a full release while the old service
@@ -102,7 +145,7 @@ For an authorized update while a conversation is active, a bounded worker can wa
 for three consecutive idle observations before invoking the normal guarded manager:
 
 ```sh
-python3 scripts/install-when-idle.py --source "$PWD/.build/runtime" --apply
+python3 scripts/install-when-idle.py --source "$PWD/.build/runtime" --node "$NODE_BIN" --apply
 ```
 
 This waits at most 20 minutes by default. It cancels if the installed release or

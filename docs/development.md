@@ -6,7 +6,7 @@ release, so normal editing and builds do not change daily use.
 ## Prerequisites
 
 - macOS 14 or later with Xcode Command Line Tools for Swift, `xcrun`, and `/usr/bin/python3`.
-- Node.js 26.9.0 and npm. The installer defaults to `/opt/homebrew/bin/node`;
+- Node.js 26.15.0 and npm. The installer defaults to `/opt/homebrew/bin/node`;
   another reviewed executable can be selected with `--node`.
 - Network access to restore the exact locked npm dependencies.
 
@@ -18,6 +18,7 @@ ad-hoc signed, not a notarized or universal distribution.
 
 ```sh
 npm ci --ignore-scripts
+npm --prefix gateway ci --ignore-scripts
 npm run check
 ```
 
@@ -33,6 +34,7 @@ The individual commands are:
 | --- | --- |
 | `npm run build` | Build the patched runtime into `.build/runtime` |
 | `npm test` | Offline provider, IPC, journal, and client-contract tests |
+| `npm run test:gateway` | Offline Linux and macOS gateway and Mac connector tests |
 | `npm run test:integration` | Replay/event tests against the built runtime |
 | `npm run test:operations` | Isolated Python lifecycle/control tests |
 | `npm run test:build` | Build-input and reproducibility guards |
@@ -40,6 +42,23 @@ The individual commands are:
 Run the build before integration tests. Inspect failures; do not repair them by
 patching generated files or weakening integrity/correlation checks. The exact
 upstream package and patched file hashes live in `integration/upstream.json`.
+
+### Upstream compatibility and rollback
+
+The optional gateway is a separate package with no runtime dependencies.
+`gateway/compatibility.json` pins Even Terminal 0.20.1 as a protocol reference.
+Run `npm --prefix gateway run verify:reference` with network access to compare
+the npm archive digest, individual files and the documented HTTP methods
+against its bundled router. The verifier reads the archive in memory. It never
+runs upstream code or reads a local Even profile. This is a static protocol
+check. Live pairing and end-to-end G2 testing are separate.
+
+The Mac bridge still patches the reviewed multi-file 0.10.4 package. The
+0.20.1 bundle has a different layout and cannot take that patch. Keep it out
+of the desktop lock, service and configuration. New installations require Node
+26.15.0. Existing verified rollback snapshots retain their original Node
+26.9.0 executable and version check. Keep the old executable at its recorded
+path while those snapshots are needed.
 
 ## Native app
 
@@ -56,8 +75,8 @@ change the installed service. Navigation buttons can still open other apps.
 Open the bundle without `--preview` to inspect the actual local installation.
 
 Swift sources live in `macos/Sources/`; the committed icon is
-`macos/Resources/AppIcon.icns`. The build packages the Python operations helpers as
-app resources. The UI starts those helpers directly with structured arguments,
+`macos/Resources/AppIcon.icns`. The build packages the Python operations helpers and just the two Mac connector
+modules `mac-link.mjs` and `mac-protocol.mjs` as app resources. The UI starts those helpers directly with structured arguments,
 not a shell, and reads their JSON output. See [native app details](../macos/README.md).
 
 Building the app and installing it are separate steps. Opening its window does

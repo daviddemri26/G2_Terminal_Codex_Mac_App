@@ -228,6 +228,28 @@ struct CommandResult: Sendable {
     }
 }
 
+struct ServerLinkStatus: Decodable {
+    let state: String
+    let installed: Bool
+    let running: Bool
+    let allowWrites: Bool
+
+    var label: String {
+        switch state {
+        case "online": "Connected"
+        case "stopped": "Stopped"
+        case "reconnecting": "Reconnecting…"
+        case "bridge-unavailable": "Waiting for local bridge"
+        case "account-unavailable": "No verified owner"
+        case "account-conflict": "Multiple owners"
+        case "account-changed": "Owner changed"
+        case "offline": "Offline"
+        case "unpaired": "Not paired"
+        default: "Status unavailable"
+        }
+    }
+}
+
 enum ControlFailure: LocalizedError {
     case message(String)
     var errorDescription: String? {
