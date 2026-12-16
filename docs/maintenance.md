@@ -4,6 +4,42 @@ Use Even Terminal for Codex Mac App for ordinary status, start/stop, launch-at-l
 and rollback. Runtime updates are reviewed local installations; there is no remote
 update feed or automatic download of GitHub code.
 
+## Update an existing managed Mac installation
+
+Download the complete reviewed source and unzip it in a fresh directory.
+Keep the Codex Mac App running. Quit the **Even Terminal for Codex Mac App**
+controller with ⌘Q, then double-click **Update Even Terminal for Codex Mac
+App.command** in Finder. Opening this file starts the update. Keep the
+Terminal window open until it reports that both components passed verification.
+
+The updater recognizes a single signed controller in `/Applications` or
+`~/Applications` and uses the existing managed installation for the signed-in
+Mac user. It checks the old release and its Node executable before building
+the new release. It restores pinned packages with lifecycle scripts disabled,
+runs the offline suites and native checks, and waits up to five minutes for
+the controller window process to quit. The existing update queue then waits
+up to 20 minutes for three consecutive idle checks. It never forces a quit or
+retries an uncertain delivery.
+
+The updater checks the bridge, its rollback release and local settings before
+replacing the controller in the same Applications folder. The old app is
+saved under `~/Library/Application Support/EvenCodexBridge/app-backups`.
+If the bridge verifies but the controller replacement fails, close the
+controller and reopen the same updater. It skips a matching runtime to
+preserve the original rollback. A failed idle check leaves the controller
+untouched. Leave the old Node executable in place for rollback.
+
+Pairing, launch-at-login and formatting preferences remain in place. The
+updater does not import private links, enable write access or send prompts.
+Once the controller opens, follow [Connect the Mac](../gateway/mac.md) to
+import your private link explicitly. Device connectivity still needs a test
+from the phone and glasses.
+
+To inspect the prerequisites without starting an update, run
+`/usr/bin/python3 -IB scripts/guided-update.py --check` from the repository
+root. Using `--apply` starts the same update as the Finder launcher. The
+separate **Install** launcher is for new installations.
+
 ## Read status first
 
 These commands do not submit prompts or change the service:
