@@ -268,6 +268,47 @@ test('writes use the mapped owner, retain action correlation, respect read-only 
   assert.deepEqual(server.calls, []);
 });
 
+test('a confirmed desktop lock on a server follow-up allows only a manual retry', async t => {
+  const { server, mac, call } = await fixture(t);
+  const { sessionId } = await call('prompt', { text: 'Start' }, 202);
+  const message = { sessionId, text: 'Continue' };
+  const key = { 'Idempotency-Key': 'follow-up' };
+  const attempts = [];
+  server.prompt = async id => {
+    attempts.push(id);
+    throw Object.assign(new Error('private broker details'), { statusCode: 423, outcomeUnknown: false });
+  };
+  assert.deepEqual(await call('prompt', message, 423, key), {
+    error: 'Close this chat in Codex, then retry on G2.',
+  });
+  assert.deepEqual(attempts, ['new-server']);
+  delete server.prompt;
+  assert.equal((await call('prompt', message, 202, key)).sessionId, sessionId);
+  assert.deepEqual(server.calls.map(([, id]) => id), [null, 'new-server']);
+  assert.deepEqual(mac.calls, []);
+});
+
+test('desktop lock advice excludes Mac, creation and unconfirmed outcomes', async t => {
+  const { server, mac, call, sessions } = await fixture(t);
+  const [linux, desktop] = await sessions();
+  const lock = outcomeUnknown => async () => {
+    throw Object.assign(new Error('private broker details'), { statusCode: 423, outcomeUnknown });
+  };
+  server.prompt = mac.prompt = lock(false);
+  const generic = { error: 'Request unavailable' };
+  assert.deepEqual(await call('prompt', { text: 'Create' }, 423), generic);
+  assert.deepEqual(await call('prompt', { sessionId: desktop.id, text: 'Mac' }, 423), generic);
+  const message = { sessionId: linux.id, text: 'Follow-up' };
+  server.prompt = lock(undefined);
+  assert.deepEqual(await call('prompt', message, 423), generic);
+  server.prompt = lock(true);
+  const uncertain = { error: 'Delivery unconfirmed. Check the conversation before sending again.' };
+  assert.deepEqual(await call('prompt', message, 503), uncertain);
+  delete server.prompt;
+  assert.deepEqual(await call('prompt', message, 409), uncertain);
+  assert.deepEqual(server.calls, []);
+});
+
 test('delivery receipts block duplicate and ambiguous prompts across restarts', async t => {
   const { server, mac, call, sessions, restart } = await fixture(t);
   const [, { id: sessionId }] = await sessions();

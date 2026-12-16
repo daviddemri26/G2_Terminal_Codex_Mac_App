@@ -117,6 +117,9 @@ function deliveries(catalog, events) {
           .includes(error?.statusCode));
       if (!refused || catalog.closed) throw new Problem(503, unknown);
       db.prepare('DELETE FROM receipts WHERE delivery=?').run(delivery);
+      if (source.host === 'server' && entry && error.statusCode === 423 && error.outcomeUnknown === false) {
+        throw new Problem(423, 'Close this chat in Codex, then retry on G2.');
+      }
       throw error;
     } finally {
       if (!entry) events.endCreate(created);
