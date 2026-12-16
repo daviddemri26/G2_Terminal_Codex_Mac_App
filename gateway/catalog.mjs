@@ -205,7 +205,7 @@ export class Catalog {
         return {
           id: row.id, provider: 'codex', timestamp: new Date(row.time).toISOString(),
           // Even can prepend a slash independently of connectivity.
-          title: symbol + (online ? ' ' : '! ') + row.title,
+          title: symbol + (online ? ' ' : '\\ ') + row.title,
           cwd: online ? row.cwd : '', status: online ? row.status : 'idle',
           readOnly: !online || row.readOnly, offline: !online,
         };

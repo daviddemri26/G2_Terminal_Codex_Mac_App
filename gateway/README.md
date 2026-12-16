@@ -11,10 +11,10 @@ The gateway never starts a second desktop engine or connects to a shell.
 | --- | --- | --- |
 | ● Release checklist | Server | Online |
 | ■ Travel notes | Codex Mac App | Online |
-| ■! Travel notes | Codex Mac App | Offline |
-| ●! Release checklist | Server | Offline |
+| `■\` Travel notes | Codex Mac App | Offline |
+| `●\` Release checklist | Server | Offline |
 
-An exclamation mark immediately after the symbol means the host is unavailable
+A backslash immediately after the symbol means the host is unavailable
 or its catalog could not be validated. Some clients add a slash before a title
 even when both hosts are online. Only the gateway sets the offline flag.
 A source that withholds its working directory uses the virtual folder G2.

@@ -21,7 +21,7 @@ the Even AI chatbot and the existing direct Mac pairing.
    delivery and interaction checks. **Make read-only** revokes remote actions.
    Replacing a pairing in the app always starts in read-only mode.
 5. Open the list in Even Terminal. **●** marks a server conversation and **■**
-   marks a Mac conversation. **■!** means the Mac is unavailable. The server
+   marks a Mac conversation. `■\` means the Mac is unavailable. The server
    keeps cached titles so the conversation is recognizable. Reopen the list
    after waking the Mac. New conversations always start on the server.
 
